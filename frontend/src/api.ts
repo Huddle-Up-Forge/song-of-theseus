@@ -51,6 +51,7 @@ export const api = {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ title }),
   }),
+  duplicateWorkspace: (id: string) => request<WorkspaceSummary>(`/api/workspaces/${id}/duplicate`, { method: 'POST' }),
   deleteWorkspace: (id: string) => request<{ id: string; status: string }>(`/api/workspaces/${id}`, { method: 'DELETE' }),
   project: (id: string) => request<Project>(`/api/projects/${id}`),
   midiProject: (id: string) => request<MidiProject>(`/api/midi-projects/${id}`),
@@ -76,11 +77,12 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ singer_id: singerId }),
     }),
-  saveLyricsDraft: (id: string, lyrics: string[], originals: string[]) =>
-    request<{ status: string }>(`/api/projects/${id}/draft`, {
+  saveLyricsDraft: (id: string, lyrics: string[], originals: string[], voiceReferenceIndices: (number | null)[], revision: number, keepalive = false) =>
+    request<{ status: string; revision: number; final_invalidated: boolean }>(`/api/projects/${id}/draft`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ lyrics, originals }),
+      body: JSON.stringify({ lyrics, originals, voice_reference_indices: voiceReferenceIndices, revision }),
+      keepalive,
     }),
   saveMidiDraft: (id: string, edited: string[], lrcSource: string, lrcLines: MidiLyricLine[], useLrcLyrics: boolean) =>
     request<{ status: string }>(`/api/midi-projects/${id}/draft`, {
@@ -135,11 +137,29 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ index, lyrics, steps, pitch_shift: pitchShift }),
     }),
-  generate: (id: string, lines: { index: number; text: string }[], steps: number, pitchShift: number) =>
+  generate: (id: string, lines: { index: number; text: string }[], steps: number, pitchShift: number, accompanimentVolumePercent: number, normalizeVocals: boolean, targetLufs: number, denoiseStrength: number) =>
     request<{ job_id: string; status: string; changed_lines: number }>(`/api/projects/${id}/generate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ lines, steps, pitch_shift: pitchShift }),
+      body: JSON.stringify({ lines, steps, pitch_shift: pitchShift, accompaniment_volume_percent: accompanimentVolumePercent, normalize_vocals: normalizeVocals, target_lufs: targetLufs, denoise_strength: denoiseStrength }),
+    }),
+  postprocessVocalDraft: (id: string, normalizeVocals: boolean, targetLufs: number, denoiseStrength: number) =>
+    request<{ job_id: string; status: string }>(`/api/projects/${id}/vocal-draft/postprocess`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ normalize_vocals: normalizeVocals, target_lufs: targetLufs, denoise_strength: denoiseStrength }),
+    }),
+  mixVocalDraft: (id: string, accompanimentVolumePercent: number) =>
+    request<{ last_generation: NonNullable<Project['last_generation']> }>(`/api/projects/${id}/vocal-draft/mix`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accompaniment_volume_percent: accompanimentVolumePercent }),
+    }),
+  remix: (id: string, accompanimentVolumePercent: number) =>
+    request<{ last_generation: NonNullable<Project['last_generation']> }>(`/api/projects/${id}/remix`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accompaniment_volume_percent: accompanimentVolumePercent }),
     }),
   cancel: (id: string) => request<Job>(`/api/jobs/${id}/cancel`, { method: 'POST' }),
 };

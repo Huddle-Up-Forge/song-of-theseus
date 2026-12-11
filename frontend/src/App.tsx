@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AudioLines, Check, ChevronDown, ChevronRight, Clock3, Cpu,
   Download, FileAudio, FileMusic, FileText, Headphones, LoaderCircle, Music2, Pause, Play, Plus,
-  FolderOpen, Home, Mic2, Pencil, Radio, RefreshCw, Sparkles, Square, Trash2, Upload, Volume2, VolumeX, WandSparkles, X,
+  Copy, FolderOpen, Home, Mic2, Pencil, Radio, RefreshCw, Sparkles, Square, Trash2, Upload, Volume2, VolumeX, WandSparkles, X,
   Settings2,
 } from 'lucide-react';
 import { api, uploadProject, watchJob } from './api';
@@ -15,6 +15,16 @@ const SETUP_DISMISSED_KEY = 'yingstudio:model-setup-dismissed';
 const TERMINAL = ['succeeded', 'failed', 'canceled'];
 const lyricsDraftKey = (id: string) => `yingstudio:lyrics:${id}`;
 const originalLyricsDraftKey = (id: string) => `yingstudio:lyrics-original:${id}`;
+const voiceReferenceDraftKey = (id: string) => `yingstudio:voice-reference:${id}`;
+
+type LyricsDraftSnapshot = {
+  projectId: string;
+  lyrics: string[];
+  originals: string[];
+  voiceReferenceIndices: (number | null)[];
+  signature: string;
+  revision: number;
+};
 
 function formatClock(seconds: number) {
   const mins = Math.floor(seconds / 60).toString().padStart(2, '0');
@@ -23,9 +33,17 @@ function formatClock(seconds: number) {
 }
 
 function formatLrcTimestamp(seconds: number) {
-  const mins = Math.floor(seconds / 60).toString().padStart(2, '0');
-  const secs = (seconds % 60).toFixed(2).padStart(5, '0');
+  const totalCentiseconds = Math.max(0, Math.round(seconds * 100));
+  const mins = Math.floor(totalCentiseconds / 6000).toString().padStart(2, '0');
+  const wholeSeconds = Math.floor(totalCentiseconds / 100) % 60;
+  const centiseconds = totalCentiseconds % 100;
+  const secs = `${wholeSeconds.toString().padStart(2, '0')}.${centiseconds.toString().padStart(2, '0')}`;
   return `${mins}:${secs}`;
+}
+
+function safeDownloadName(value: string) {
+  const clean = value.replace(/[<>:"/\\|?*\u0000-\u001F]/g, '_').trim();
+  return clean || 'Song of Theseus';
 }
 
 function parseLrcTimestamp(value: string): number | null {
@@ -76,10 +94,12 @@ type WorkspaceHomeProps = {
   onNewMidi: () => void;
   onOpen: (workspace: WorkspaceSummary) => void;
   onRename: (workspace: WorkspaceSummary) => void;
+  onDuplicate: (workspace: WorkspaceSummary) => void;
+  duplicatingId: string | null;
   onDelete: (workspace: WorkspaceSummary) => void;
 };
 
-function WorkspaceHome({ workspaces, loading, error, onRefresh, onNewRewrite, onNewMidi, onOpen, onRename, onDelete }: WorkspaceHomeProps) {
+function WorkspaceHome({ workspaces, loading, error, onRefresh, onNewRewrite, onNewMidi, onOpen, onRename, onDuplicate, duplicatingId, onDelete }: WorkspaceHomeProps) {
   return (
     <div className="workspace-home">
       <section className="workspace-home-hero">
@@ -124,6 +144,7 @@ function WorkspaceHome({ workspaces, loading, error, onRefresh, onNewRewrite, on
                 <button className="workspace-card-open" onClick={() => onOpen(item)}>继续<ChevronRight size={15} /></button>
                 <span className="workspace-card-actions">
                   <button className="workspace-card-action" onClick={() => onRename(item)} aria-label={`重命名工作区 ${item.title}`} title="重命名"><Pencil size={13} /><span>重命名</span></button>
+                  <button className="workspace-card-action" onClick={() => onDuplicate(item)} disabled={duplicatingId !== null || item.status !== 'ready'} aria-label={`复制工作区 ${item.title}`} title={item.status === 'ready' ? '复制项目' : '项目准备完成后可复制'}>{duplicatingId === item.id ? <LoaderCircle size={13} className="spin" /> : <Copy size={13} />}<span>{duplicatingId === item.id ? '复制中' : '复制'}</span></button>
                   <button className="workspace-card-action workspace-card-delete" onClick={() => onDelete(item)} aria-label={`删除工作区 ${item.title}`} title="删除"><Trash2 size={13} /><span>删除</span></button>
                 </span>
               </article>
@@ -153,10 +174,17 @@ function App() {
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [workspacesLoading, setWorkspacesLoading] = useState(true);
   const [workspacesError, setWorkspacesError] = useState('');
+  const [duplicatingWorkspaceId, setDuplicatingWorkspaceId] = useState<string | null>(null);
   const [activeJob, setActiveJob] = useState<Job | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [steps, setSteps] = useState(32);
   const [pitchShift, setPitchShift] = useState(0);
+  const [accompanimentVolumePercent, setAccompanimentVolumePercent] = useState(100);
+  const [normalizeVocals, setNormalizeVocals] = useState(true);
+  const [targetVocalLufs, setTargetVocalLufs] = useState(-18);
+  const [denoiseStrength, setDenoiseStrength] = useState(0);
+  const [remixBusy, setRemixBusy] = useState(false);
+  const [vocalMixBusy, setVocalMixBusy] = useState(false);
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [lrcFile, setLrcFile] = useState<File | null>(null);
   const [lrcText, setLrcText] = useState('');
@@ -184,12 +212,20 @@ function App() {
   const [isDragging, setIsDragging] = useState(false);
   const [toast, setToast] = useState('');
   const [error, setError] = useState('');
+  const [draftSaveStatus, setDraftSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved');
+  const [draftSaveError, setDraftSaveError] = useState('');
   const [showLrcPaste, setShowLrcPaste] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const lrcInput = useRef<HTMLInputElement>(null);
   const singerAudioInput = useRef<HTMLInputElement>(null);
   const eventSources = useRef(new Map<string, EventSource>());
+  const latestLyricsDraftRef = useRef<LyricsDraftSnapshot | null>(null);
+  const lyricsSaveWorkerRef = useRef<Promise<void> | null>(null);
+  const savedLyricsSignaturesRef = useRef(new Map<string, string>());
+  const failedLyricsSignatureRef = useRef<string | null>(null);
+  const lyricsRevisionRef = useRef(0);
+  const saveLyricsQueueRef = useRef<(() => Promise<void>) | null>(null);
 
   const refreshSetupModels = useCallback(async () => {
     const next = await api.setupModels();
@@ -241,16 +277,19 @@ function App() {
     try {
       const draft = JSON.parse(localStorage.getItem(lyricsDraftKey(id)) || 'null') as string[] | null;
       const originalDraft = JSON.parse(localStorage.getItem(originalLyricsDraftKey(id)) || 'null') as string[] | null;
-      if (Array.isArray(draft) || Array.isArray(originalDraft)) {
+      const referenceDraft = JSON.parse(localStorage.getItem(voiceReferenceDraftKey(id)) || 'null') as (number | null)[] | null;
+      if (Array.isArray(draft) || Array.isArray(originalDraft) || Array.isArray(referenceDraft)) {
         next.segments = next.segments.map((line, index) => ({
           ...line,
           edited: Array.isArray(draft) && typeof draft[index] === 'string' ? draft[index] : line.edited,
           original: Array.isArray(originalDraft) && typeof originalDraft[index] === 'string' ? originalDraft[index] : line.original,
+          voice_reference_index: Array.isArray(referenceDraft) && (referenceDraft[index] === null || typeof referenceDraft[index] === 'number') ? referenceDraft[index] : line.voice_reference_index,
         }));
       }
     } catch {
       localStorage.removeItem(lyricsDraftKey(id));
       localStorage.removeItem(originalLyricsDraftKey(id));
+      localStorage.removeItem(voiceReferenceDraftKey(id));
     }
     setProject(next);
     return next;
@@ -295,6 +334,7 @@ function App() {
       setWorkspaces((current) => current.filter((workspaceItem) => workspaceItem.id !== item.id));
       if (project?.id === item.id) setProject(null);
       localStorage.removeItem(lyricsDraftKey(item.id));
+      localStorage.removeItem(voiceReferenceDraftKey(item.id));
       if (localStorage.getItem(LOCAL_PROJECT_KEY) === item.id) localStorage.removeItem(LOCAL_PROJECT_KEY);
       if (localStorage.getItem('yingstudio:last-midi-project') === item.id) localStorage.removeItem('yingstudio:last-midi-project');
       localStorage.removeItem(originalLyricsDraftKey(item.id));
@@ -304,6 +344,23 @@ function App() {
       window.setTimeout(() => setToast(''), 4200);
     } catch (cause) {
       setWorkspacesError(cause instanceof Error ? cause.message : '删除工作区失败。');
+    }
+  };
+
+  const duplicateWorkspace = async (projectId: string) => {
+    setDuplicatingWorkspaceId(projectId);
+    setWorkspacesError('');
+    try {
+      if (project?.id === projectId && project.status === 'ready') {
+        await saveLyricsQueueRef.current?.();
+      }
+      const duplicated = await api.duplicateWorkspace(projectId);
+      window.location.assign(`/?project=${encodeURIComponent(duplicated.id)}&type=${duplicated.workflow_type}`);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : '复制工作区失败。';
+      if (showHome) setWorkspacesError(message);
+      else setError(message);
+      setDuplicatingWorkspaceId(null);
     }
   };
 
@@ -374,16 +431,19 @@ function App() {
         try {
           const draft = JSON.parse(localStorage.getItem(lyricsDraftKey(requestedProject)) || 'null') as string[] | null;
           const originalDraft = JSON.parse(localStorage.getItem(originalLyricsDraftKey(requestedProject)) || 'null') as string[] | null;
-          if (Array.isArray(draft) || Array.isArray(originalDraft)) {
+          const referenceDraft = JSON.parse(localStorage.getItem(voiceReferenceDraftKey(requestedProject)) || 'null') as (number | null)[] | null;
+          if (Array.isArray(draft) || Array.isArray(originalDraft) || Array.isArray(referenceDraft)) {
             saved.segments = saved.segments.map((line, index) => ({
               ...line,
               edited: Array.isArray(draft) && typeof draft[index] === 'string' ? draft[index] : line.edited,
               original: Array.isArray(originalDraft) && typeof originalDraft[index] === 'string' ? originalDraft[index] : line.original,
+              voice_reference_index: Array.isArray(referenceDraft) && (referenceDraft[index] === null || typeof referenceDraft[index] === 'number') ? referenceDraft[index] : line.voice_reference_index,
             }));
           }
         } catch {
           localStorage.removeItem(lyricsDraftKey(requestedProject));
           localStorage.removeItem(originalLyricsDraftKey(requestedProject));
+          localStorage.removeItem(voiceReferenceDraftKey(requestedProject));
         }
         setProject(saved);
         const unfinished = saved.jobs.find((job) => job.status === 'queued' || job.status === 'running');
@@ -440,6 +500,85 @@ function App() {
     return () => window.clearInterval(timer);
   }, [showSettings, setupHasDownloads, refreshSetupModels]);
 
+  const saveLyricsQueue = useCallback((): Promise<void> => {
+    if (lyricsSaveWorkerRef.current) return lyricsSaveWorkerRef.current;
+
+    const worker = (async () => {
+      while (true) {
+        const snapshot = latestLyricsDraftRef.current;
+        if (!snapshot) return;
+
+        const savedSignature = savedLyricsSignaturesRef.current.get(snapshot.projectId);
+        if (snapshot.signature === savedSignature) {
+          if (latestLyricsDraftRef.current?.signature === snapshot.signature) {
+            setDraftSaveStatus('saved');
+            setDraftSaveError('');
+          }
+          return;
+        }
+        if (failedLyricsSignatureRef.current === snapshot.signature) {
+          throw new Error(draftSaveError || '歌词保存失败，请重试。');
+        }
+
+        if (latestLyricsDraftRef.current?.projectId === snapshot.projectId) {
+          setDraftSaveStatus('saving');
+          setDraftSaveError('');
+        }
+        let result: Awaited<ReturnType<typeof api.saveLyricsDraft>>;
+        try {
+          result = await api.saveLyricsDraft(
+            snapshot.projectId,
+            snapshot.lyrics,
+            snapshot.originals,
+            snapshot.voiceReferenceIndices,
+            snapshot.revision,
+          );
+          if (result.status !== 'saved') {
+            throw new Error('检测到另一份更新的歌词保存版本。请刷新工作区后继续。');
+          }
+        } catch (cause) {
+          failedLyricsSignatureRef.current = snapshot.signature;
+          if (latestLyricsDraftRef.current?.signature === snapshot.signature) {
+            setDraftSaveStatus('error');
+            setDraftSaveError(cause instanceof Error ? cause.message : '歌词保存失败。');
+          }
+          throw cause;
+        }
+
+        savedLyricsSignaturesRef.current.set(snapshot.projectId, snapshot.signature);
+        if (result.final_invalidated) {
+          setProject((current) => current?.id === snapshot.projectId
+            ? { ...current, last_generation: null, vocal_draft: null, latest_previews: {} }
+            : current);
+        }
+        if (latestLyricsDraftRef.current?.signature === snapshot.signature) {
+          localStorage.removeItem(lyricsDraftKey(snapshot.projectId));
+          localStorage.removeItem(originalLyricsDraftKey(snapshot.projectId));
+          localStorage.removeItem(voiceReferenceDraftKey(snapshot.projectId));
+          setDraftSaveStatus('saved');
+          setDraftSaveError('');
+          return;
+        }
+      }
+    })();
+
+    let queuedWorker: Promise<void>;
+    queuedWorker = worker.finally(() => {
+      if (lyricsSaveWorkerRef.current === queuedWorker) lyricsSaveWorkerRef.current = null;
+      const latest = latestLyricsDraftRef.current;
+      if (
+        latest &&
+        savedLyricsSignaturesRef.current.get(latest.projectId) !== latest.signature &&
+        failedLyricsSignatureRef.current !== latest.signature
+      ) {
+        queueMicrotask(() => { void saveLyricsQueue().catch(() => undefined); });
+      }
+    });
+    lyricsSaveWorkerRef.current = queuedWorker;
+    return queuedWorker;
+  }, [draftSaveError]);
+  saveLyricsQueueRef.current = saveLyricsQueue;
+
   useEffect(() => {
     if (!project) return;
     try {
@@ -451,6 +590,10 @@ function App() {
         originalLyricsDraftKey(project.id),
         JSON.stringify(project.segments.map((line) => line.original)),
       );
+      localStorage.setItem(
+        voiceReferenceDraftKey(project.id),
+        JSON.stringify(project.segments.map((line) => line.voice_reference_index ?? null)),
+      );
     } catch {
       // The project remains usable when browser storage is unavailable/full.
     }
@@ -458,21 +601,68 @@ function App() {
 
   useEffect(() => {
     if (!project || project.status !== 'ready') return;
-    const timer = window.setTimeout(() => {
-      void api.saveLyricsDraft(
-        project.id,
-        project.segments.map((line) => line.edited),
-        project.segments.map((line) => line.original),
-      ).catch((cause) => setError(cause instanceof Error ? cause.message : '保存歌词草稿失败。'));
-    }, 650);
-    return () => window.clearTimeout(timer);
-  }, [project?.id, project?.segments, project?.status]);
+    const lyrics = project.segments.map((line) => line.edited);
+    const originals = project.segments.map((line) => line.original);
+    const voiceReferenceIndices = project.segments.map((line) => line.voice_reference_index ?? null);
+    const signature = JSON.stringify([project.id, lyrics, originals, voiceReferenceIndices]);
+    if (latestLyricsDraftRef.current?.projectId === project.id && latestLyricsDraftRef.current.signature === signature) return;
+
+    const revision = Math.max(
+      Date.now() * 1000 + Math.floor(Math.random() * 1000),
+      lyricsRevisionRef.current + 1,
+    );
+    lyricsRevisionRef.current = revision;
+    latestLyricsDraftRef.current = { projectId: project.id, lyrics, originals, voiceReferenceIndices, signature, revision };
+    if (failedLyricsSignatureRef.current !== signature) failedLyricsSignatureRef.current = null;
+    void saveLyricsQueue().catch(() => undefined);
+  }, [project?.id, project?.segments, project?.status, saveLyricsQueue]);
+
+  useEffect(() => {
+    if (!project) return;
+    setAccompanimentVolumePercent(
+      project.last_generation?.accompaniment_volume_percent
+      ?? project.vocal_draft?.suggested_accompaniment_volume_percent
+      ?? 100,
+    );
+  }, [project?.id, project?.vocal_draft?.run_id]);
+
+  useEffect(() => {
+    setNormalizeVocals(project?.vocal_draft?.normalize_vocals ?? true);
+    setTargetVocalLufs(project?.vocal_draft?.target_lufs ?? -18);
+    setDenoiseStrength(project?.vocal_draft?.denoise_strength ?? 0);
+  }, [project?.id, project?.vocal_draft?.created_at]);
+
+  useEffect(() => {
+    const saveOnPageHide = () => {
+      const snapshot = latestLyricsDraftRef.current;
+      if (!snapshot || savedLyricsSignaturesRef.current.get(snapshot.projectId) === snapshot.signature) return;
+      void api.saveLyricsDraft(snapshot.projectId, snapshot.lyrics, snapshot.originals, snapshot.voiceReferenceIndices, snapshot.revision, true).catch(() => undefined);
+    };
+    window.addEventListener('pagehide', saveOnPageHide);
+    return () => window.removeEventListener('pagehide', saveOnPageHide);
+  }, []);
 
   const changedCount = project?.segments.filter((line) => line.original.trim() !== line.edited.trim()).length ?? 0;
+  const exportOriginalLyrics = () => {
+    if (!project || project.segments.length === 0) return;
+    const lrc = project.segments
+      .map((line) => `[${formatLrcTimestamp(line.start)}]${line.original ?? ''}`)
+      .join('\r\n');
+    const file = new Blob([`${lrc}\r\n`], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(file);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${safeDownloadName(project.title || 'Song of Theseus')}-原词.lrc`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
   const selectedLine = project?.segments[selectedIndex];
   const generationBusy = activeJob?.kind === 'generate_song' && (activeJob.status === 'queued' || activeJob.status === 'running');
+  const vocalPostprocessBusy = activeJob?.kind === 'postprocess_vocals' && (activeJob.status === 'queued' || activeJob.status === 'running');
   const previewBusy = Object.values(previewJobs).some((job) => job.status === 'queued' || job.status === 'running');
-  const timingLocked = timingSaving || project?.status !== 'ready' || generationBusy || previewBusy;
+  const timingLocked = timingSaving || project?.status !== 'ready' || generationBusy || vocalPostprocessBusy || vocalMixBusy || remixBusy || previewBusy;
 
   const startNewProject = () => {
     setShowHome(false);
@@ -590,6 +780,7 @@ function App() {
         singer_profile: result.singer_profile ?? null,
         latest_previews: result.invalidated_previews ? {} : current.latest_previews,
         last_generation: result.final_invalidated ? null : current.last_generation,
+        vocal_draft: result.final_invalidated ? null : current.vocal_draft,
       } : current);
       if (result.invalidated_previews) {
         setPreviewJobs({});
@@ -683,6 +874,16 @@ function App() {
     });
   };
 
+  const setLineVoiceReference = (index: number, referenceIndex: number | null) => {
+    setProject((current) => {
+      if (!current) return current;
+      const segments = current.segments.map((line, lineIndex) => lineIndex === index
+        ? { ...line, voice_reference_index: referenceIndex }
+        : line);
+      return { ...current, segments };
+    });
+  };
+
   const commitLineTime = async (index: number, edge: 'start' | 'end', value: string) => {
     if (!project) return;
     const id = project.id;
@@ -758,6 +959,7 @@ function App() {
           segments,
           latest_previews: latestPreviews,
           last_generation: saved.final_invalidated ? null : current.last_generation,
+          vocal_draft: saved.final_invalidated ? null : current.vocal_draft,
         };
       });
       if (saved.invalidated_preview_indices.includes(selectedIndex)) setComparison(null);
@@ -785,14 +987,28 @@ function App() {
     setError('');
     setLineMutationSaving(true);
     try {
-      const saved = await api.updateLyricsLines(id, lines);
+      const segmentKey = (line: Project['segments'][number]) => `${line.start.toFixed(3)}:${line.end.toFixed(3)}`;
+      const nextIndexByKey = new Map(lines.map((line, index) => [segmentKey(line), index]));
+      const oldIndexByKey = new Map(project.segments.map((line, index) => [segmentKey(line), index]));
+      const remappedLines = lines.map((line) => {
+        const oldIndex = oldIndexByKey.get(segmentKey(line));
+        if (oldIndex === undefined) return { ...line, voice_reference_index: null };
+        const oldReferenceIndex = line.voice_reference_index ?? null;
+        if (oldReferenceIndex === null) return { ...line, voice_reference_index: null };
+        const sourceLine = project.segments[oldReferenceIndex];
+        const nextReferenceIndex = sourceLine ? nextIndexByKey.get(segmentKey(sourceLine)) : undefined;
+        return { ...line, voice_reference_index: nextReferenceIndex ?? null };
+      });
+      const saved = await api.updateLyricsLines(id, remappedLines);
       localStorage.setItem(lyricsDraftKey(id), JSON.stringify(saved.segments.map((line) => line.edited)));
       localStorage.setItem(originalLyricsDraftKey(id), JSON.stringify(saved.segments.map((line) => line.original)));
+      localStorage.setItem(voiceReferenceDraftKey(id), JSON.stringify(saved.segments.map((line) => line.voice_reference_index ?? null)));
       setProject((current) => current?.id === id ? {
         ...current,
         segments: saved.segments,
         latest_previews: {},
         last_generation: null,
+        vocal_draft: null,
       } : current);
       setTimingDrafts({});
       setPreviewJobs({});
@@ -885,6 +1101,7 @@ function App() {
     setError('');
     setSelectedIndex(index);
     try {
+      await saveLyricsQueue();
       const result = await api.preview(project.id, index, line.edited, steps, pitchShift);
       setPreviewJobs((current) => ({ ...current, [index]: { id: result.job_id, project_id: project.id, parent_id: null, kind: 'preview', status: 'queued', progress: 0, label: '进入试听队列', error: null, result: null, created_at: new Date().toISOString(), updated_at: new Date().toISOString() } }));
       setComparison({ index, mode: 'generated', src: '', autoPlay: true });
@@ -898,12 +1115,24 @@ function App() {
     if (!project) return;
     setError('');
     try {
+      await saveLyricsQueue();
+      const latestDraft = latestLyricsDraftRef.current;
       const result = await api.generate(
         project.id,
-        project.segments.map((line, index) => ({ index, text: line.edited })),
+        project.segments.map((line, index) => ({
+          index,
+          text: latestDraft?.projectId === project.id ? latestDraft.lyrics[index] : line.edited,
+        })),
         steps,
         pitchShift,
+        accompanimentVolumePercent,
+        normalizeVocals,
+        targetVocalLufs,
+        denoiseStrength,
       );
+      setProject((current) => current?.id === project.id
+        ? { ...current, vocal_draft: null, last_generation: null }
+        : current);
       setActiveJob({ id: result.job_id, project_id: project.id, parent_id: null, kind: 'generate_song', status: 'queued', progress: 0, label: `等待 GPU 队列 · 0/${result.changed_lines} 句`, error: null, result: null, line_count: result.changed_lines, lines_done: 0, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
       connectJob(result.job_id, project.id);
       setToast(`已排入 ${result.changed_lines} 句重唱任务。试听请求会优先调度。`);
@@ -911,6 +1140,82 @@ function App() {
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '整曲任务提交失败。');
     }
+  };
+
+  const applyAccompanimentVolume = async () => {
+    if (!project || !project.last_generation || remixBusy) return;
+    setError('');
+    setRemixBusy(true);
+    try {
+      const result = await api.remix(project.id, accompanimentVolumePercent);
+      setProject((current) => current?.id === project.id
+        ? { ...current, last_generation: result.last_generation }
+        : current);
+      setToast(`已将伴奏音量设为 ${accompanimentVolumePercent}%，整曲已重新混音。`);
+      window.setTimeout(() => setToast(''), 4200);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '重新混音失败。');
+    } finally {
+      setRemixBusy(false);
+    }
+  };
+
+  const reprocessVocalDraft = async () => {
+    if (!project?.vocal_draft || vocalPostprocessBusy) return;
+    setError('');
+    try {
+      const result = await api.postprocessVocalDraft(
+        project.id,
+        normalizeVocals,
+        targetVocalLufs,
+        denoiseStrength,
+      );
+      setProject((current) => current?.id === project.id
+        ? { ...current, last_generation: null }
+        : current);
+      const queued: Job = {
+        id: result.job_id,
+        project_id: project.id,
+        parent_id: null,
+        kind: 'postprocess_vocals',
+        status: 'queued',
+        progress: 0,
+        label: '等待改词人声后处理',
+        error: null,
+        result: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+      setActiveJob(queued);
+      connectJob(result.job_id, project.id);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '改词人声后处理任务提交失败。');
+    }
+  };
+
+  const mixVocalDraft = async () => {
+    if (!project?.vocal_draft || vocalMixBusy || generationBusy || vocalPostprocessBusy) return;
+    setError('');
+    setVocalMixBusy(true);
+    try {
+      const result = await api.mixVocalDraft(project.id, accompanimentVolumePercent);
+      setProject((current) => current?.id === project.id
+        ? { ...current, last_generation: result.last_generation }
+        : current);
+      setToast('已将试听的人声版合成到伴奏。');
+      window.setTimeout(() => setToast(''), 4200);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '合成到伴奏失败。');
+    } finally {
+      setVocalMixBusy(false);
+    }
+  };
+
+  const retryLyricsSave = () => {
+    failedLyricsSignatureRef.current = null;
+    setDraftSaveError('');
+    setDraftSaveStatus('saving');
+    void saveLyricsQueue().catch(() => undefined);
   };
 
   const cancelGeneration = async () => {
@@ -939,6 +1244,12 @@ function App() {
 
   const previewJob = selectedIndex in previewJobs ? previewJobs[selectedIndex] : undefined;
   const hasGeneratedSong = Boolean(project?.last_generation);
+  const hasVocalDraft = Boolean(project?.vocal_draft);
+  const vocalPostprocessSettingsChanged = Boolean(project?.vocal_draft && (
+    project.vocal_draft.normalize_vocals !== normalizeVocals
+    || (normalizeVocals && project.vocal_draft.target_lufs !== targetVocalLufs)
+    || project.vocal_draft.denoise_strength !== denoiseStrength
+  ));
 
   return (
     <div className="studio-shell">
@@ -980,7 +1291,7 @@ function App() {
         </header>
 
         <div className="content-wrap">
-          {showHome ? <WorkspaceHome workspaces={workspaces} loading={workspacesLoading} error={workspacesError} onRefresh={() => void refreshWorkspaces()} onNewRewrite={startNewProject} onNewMidi={startNewMidiProject} onOpen={openWorkspace} onRename={(item) => void renameWorkspace(item)} onDelete={(item) => void deleteWorkspace(item)} /> : workspace === 'midi' ? <MidiStudio singers={singers} selectedSingerId={selectedSingerId} onSingerChange={chooseSinger} onOpenSingerManager={openSingerManager} refreshToken={midiProjectRefreshToken} initialProjectId={initialMidiProjectId} /> : <>
+          {showHome ? <WorkspaceHome workspaces={workspaces} loading={workspacesLoading} error={workspacesError} onRefresh={() => void refreshWorkspaces()} onNewRewrite={startNewProject} onNewMidi={startNewMidiProject} onOpen={openWorkspace} onRename={(item) => void renameWorkspace(item)} onDuplicate={(item) => void duplicateWorkspace(item.id)} duplicatingId={duplicatingWorkspaceId} onDelete={(item) => void deleteWorkspace(item)} /> : workspace === 'midi' ? <MidiStudio singers={singers} selectedSingerId={selectedSingerId} onSingerChange={chooseSinger} onOpenSingerManager={openSingerManager} refreshToken={midiProjectRefreshToken} initialProjectId={initialMidiProjectId} /> : <>
           <section className="page-hero">
             <div>
               <div className="eyebrow"><span className="eyebrow-line" />SING IT YOUR WAY <span className="eyebrow-mono">/ 逐句重构</span></div>
@@ -1023,7 +1334,7 @@ function App() {
               <div className="panel explainer-panel">
                 <div className="step-chip">FLOW <span>3 STEPS</span></div>
                 <h3>从原曲，到<br /><em>全新的演绎。</em></h3>
-                <div className="flow-list"><div className="flow-step"><span className="flow-number">01</span><span className="flow-connector" /><div><b>拆分音轨</b><small>分离原唱人声与伴奏</small></div><AudioLines size={17} /></div><div className="flow-step"><span className="flow-number">02</span><span className="flow-connector" /><div><b>逐句重唱</b><small>修改歌词，试听新声线</small></div><Headphones size={17} /></div><div className="flow-step"><span className="flow-number">03</span><div><b>合成整曲</b><small>将重唱与原伴奏拼接</small></div><Sparkles size={17} /></div></div>
+                <div className="flow-list"><div className="flow-step"><span className="flow-number">01</span><span className="flow-connector" /><div><b>拆分音轨</b><small>分离原唱人声与伴奏</small></div><AudioLines size={17} /></div><div className="flow-step"><span className="flow-number">02</span><span className="flow-connector" /><div><b>逐句重唱</b><small>修改歌词，试听新声线</small></div><Headphones size={17} /></div><div className="flow-step"><span className="flow-number">03</span><div><b>后处理与合成</b><small>试听改词人声，再合入伴奏</small></div><Sparkles size={17} /></div></div>
                 <div className="explainer-foot"><span className="tiny-wave">▂ ▄ ▆ ▃ ▇ ▄ ▂ ▅ ▃ ▇ ▄ ▂ ▆ ▃ ▅</span><span>YINGMUSIC · LOCAL INFERENCE</span></div>
               </div>
             </section>
@@ -1032,10 +1343,11 @@ function App() {
               {project.status === 'preparing' && <JobBanner job={activeJob} onCancel={cancelGeneration} />}
               <section className="source-strip panel">
                 <div className="source-cover"><div className="cover-orbit" /><AudioLines size={21} /></div>
-                <div className="source-title"><span className="micro-label">SOURCE TRACK <span className="source-live"><i /> READY</span></span><b>原曲与分离人声</b><small>{formatClock(project.duration)} · {project.segments.length} 句歌词 · 44.1 kHz</small><div className="project-singer-picker"><Mic2 size={12} /><select aria-label="当前工程歌手" value={project.singer_profile?.id || ''} onChange={(event) => void applyProjectSinger(event.target.value)} disabled={project.status !== 'ready' || projectSingerSaving || generationBusy || previewBusy}><option value="">原曲歌手</option>{project.singer_profile && !singers.some((item) => item.id === project.singer_profile?.id) && <option value={project.singer_profile.id}>{project.singer_profile.name}（已从歌手库移除）</option>}{singers.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select>{projectSingerSaving && <LoaderCircle size={12} className="spin" />}</div></div>
+                <div className="source-title"><span className="micro-label">SOURCE TRACK <span className="source-live"><i /> READY</span></span><b>原曲与分离人声</b><small>{formatClock(project.duration)} · {project.segments.length} 句歌词 · 44.1 kHz</small><div className="project-singer-picker"><Mic2 size={12} /><select aria-label="当前工程歌手" value={project.singer_profile?.id || ''} onChange={(event) => void applyProjectSinger(event.target.value)} disabled={project.status !== 'ready' || projectSingerSaving || generationBusy || vocalPostprocessBusy || vocalMixBusy || remixBusy || previewBusy}><option value="">原曲歌手</option>{project.singer_profile && !singers.some((item) => item.id === project.singer_profile?.id) && <option value={project.singer_profile.id}>{project.singer_profile.name}（已从歌手库移除）</option>}{singers.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select>{projectSingerSaving && <LoaderCircle size={12} className="spin" />}</div></div>
                 <div className="source-audio source-audio-main"><span>原曲</span><AudioPlayer src={projectAsset(project.id, 'original')} durationHint={project.duration} label="原曲" variant="source" /></div>
                 {project.status === 'ready' && <div className="source-audio source-audio-vocal"><span>原唱人声</span><AudioPlayer src={projectAsset(project.id, 'vocals')} durationHint={project.duration} label="原唱人声" variant="source" /></div>}
-                <button className="button button-quiet reset-button" onClick={startNewProject}><Plus size={15} />新建</button>
+                <button className="button button-quiet reset-button" onClick={() => void duplicateWorkspace(project.id)} disabled={project.status !== 'ready' || generationBusy || vocalPostprocessBusy || vocalMixBusy || remixBusy || previewBusy || projectSingerSaving || lineMutationSaving || timingSaving || duplicatingWorkspaceId === project.id} title="复制当前工程，沿用原曲、时间轴和原唱词"><Copy size={14} />{duplicatingWorkspaceId === project.id ? '复制中' : '复制项目'}</button>
+                <button className="button button-quiet" onClick={startNewProject}><Plus size={15} />新建</button>
               </section>
 
               {project.status !== 'ready' ? (
@@ -1045,7 +1357,7 @@ function App() {
                   <div className="edit-main">
                     <div className="panel timeline-panel">
                       <div className="timeline-topline"><div><div className="step-chip">02 <span>EDIT & LISTEN</span></div><h2>逐句编辑你的歌词</h2><p>原唱歌词可直接修正识别错误；修改后歌词用于重唱，点击试听做 A/B 对比。</p><p className="timing-note">每句起唱和句尾可分别校准；需要时会自动调整相邻句边界，句间空白保留原曲伴奏。</p>{project.lyrics_source?.startsWith('whisper-') && <p className="transcription-note"><Sparkles size={11} />本机识别的歌词初稿，歌曲可能听错；请逐句校对。</p>}</div><div className="edit-count"><b>{changedCount.toString().padStart(2, '0')}</b><span>句已修改</span></div></div>
-                      <div className="timeline-tools"><div className="timeline-legend"><span className="legend-original"><i />原始歌词</span><span className="legend-edited"><i />改写歌词</span></div><div className="timeline-tools-right"><div className="timeline-count">{project.segments.length} LINES <span>·</span> 排序按时间戳</div><button className="add-line-trigger" onClick={beginAddLine} disabled={timingLocked || lineMutationSaving || project.segments.length >= 1000}><Plus size={13} />添加歌词行</button></div></div>
+                      <div className="timeline-tools"><div className="timeline-legend"><span className="legend-original"><i />原始歌词</span><span className="legend-edited"><i />改写歌词</span></div><div className="timeline-tools-right"><div className={`draft-save-status ${draftSaveStatus}`} aria-live="polite" title={draftSaveError || '歌词逐字保存到本机'}>{draftSaveStatus === 'saving' ? <LoaderCircle size={12} className="spin" /> : draftSaveStatus === 'error' ? <X size={12} /> : <Check size={12} />}<span>{draftSaveStatus === 'saving' ? '正在保存' : draftSaveStatus === 'error' ? '保存失败' : '已保存'}</span>{draftSaveStatus === 'error' && <button onClick={retryLyricsSave}>重试</button>}</div><div className="timeline-count">{project.segments.length} LINES <span>·</span> 排序按时间戳</div><button className="button button-quiet export-lrc-button" onClick={exportOriginalLyrics} disabled={project.status !== 'ready' || project.segments.length === 0} title="导出当前原词和起唱时间"><Download size={12} />导出原词 LRC</button><button className="add-line-trigger" onClick={beginAddLine} disabled={timingLocked || lineMutationSaving || project.segments.length >= 1000}><Plus size={13} />添加歌词行</button></div></div>
                       {showAddLine && <form className="add-line-form" onSubmit={(event) => { event.preventDefault(); void addLyricsLine(); }}>
                         <div className="add-line-heading"><b><Plus size={13} />添加一句歌词</b><button type="button" className="icon-button" onClick={() => setShowAddLine(false)} aria-label="取消添加"><X size={14} /></button></div>
                         <div className="add-line-fields">
@@ -1067,7 +1379,27 @@ function App() {
                               <span>→</span>
                               <input className="line-time-input line-time-end" type="text" value={timingDrafts[timingDraftKey(project.id, index, 'end')] ?? formatLrcTimestamp(line.end)} onChange={(event) => setTimingDrafts((current) => ({ ...current, [timingDraftKey(project.id, index, 'end')]: event.target.value }))} onBlur={(event) => void commitLineTime(index, 'end', event.currentTarget.value)} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} onClick={(event) => event.stopPropagation()} disabled={timingLocked || lineMutationSaving} title="编辑此句句尾；延长时会自动后移下一句起唱点" aria-label={`第 ${index + 1} 句句尾时间，格式分:秒.百分秒`} />
                             </div>
-                            <div className="line-content"><div className="line-original"><span title="原唱识别歌词">原</span><input value={line.original} onChange={(event) => setOriginalLineText(index, event.target.value)} onClick={(event) => event.stopPropagation()} maxLength={500} disabled={timingLocked || lineMutationSaving} aria-label={`第 ${index + 1} 句原唱歌词`} placeholder="修正原唱歌词" title="可直接修改识别到的原唱歌词" /><button className="listen-button" onClick={(event) => { event.stopPropagation(); playOriginal(index); }}><Play size={11} fill="currentColor" />听原唱</button></div><div className="line-edit"><span>新</span><input value={line.edited} onChange={(event) => setLineText(index, event.target.value)} onClick={(event) => event.stopPropagation()} disabled={timingLocked || lineMutationSaving} aria-label={`第 ${index + 1} 句修改后歌词`} placeholder="输入新的歌词" /><button className={`listen-button listen-new ${lineBusy ? 'is-busy' : ''}`} disabled={lineBusy || project.status !== 'ready' || timingSaving || lineMutationSaving} title="重新生成这句并在完成后播放" onClick={(event) => { event.stopPropagation(); void requestLinePreview(index); }}>{lineBusy ? <LoaderCircle size={12} className="spin" /> : <Play size={11} fill="currentColor" />}{lineBusy ? '生成中' : '替换试听'}</button></div></div>
+                            <div className="line-content">
+                              <div className="line-original"><span title="原唱识别歌词">原</span><input value={line.original} onChange={(event) => setOriginalLineText(index, event.target.value)} onClick={(event) => event.stopPropagation()} maxLength={500} disabled={timingLocked || lineMutationSaving} aria-label={`第 ${index + 1} 句原唱歌词`} placeholder="修正原唱歌词" title="可直接修改识别到的原唱歌词" /><button className="listen-button" onClick={(event) => { event.stopPropagation(); playOriginal(index); }}><Play size={11} fill="currentColor" />听原唱</button></div>
+                              <div className="line-edit"><span>新</span><input value={line.edited} onChange={(event) => setLineText(index, event.target.value)} onClick={(event) => event.stopPropagation()} disabled={timingLocked || lineMutationSaving} aria-label={`第 ${index + 1} 句修改后歌词`} placeholder="输入新的歌词" /><button className={`listen-button listen-new ${lineBusy ? 'is-busy' : ''}`} disabled={lineBusy || project.status !== 'ready' || timingSaving || lineMutationSaving} title="重新生成这句并在完成后播放" onClick={(event) => { event.stopPropagation(); void requestLinePreview(index); }}>{lineBusy ? <LoaderCircle size={12} className="spin" /> : <Play size={11} fill="currentColor" />}{lineBusy ? '生成中' : '替换试听'}</button></div>
+                              <div className="line-reference" onClick={(event) => event.stopPropagation()}>
+                                <span><Mic2 size={11} />参考</span>
+                                <select
+                                  value={line.voice_reference_index == null ? '' : String(line.voice_reference_index)}
+                                  onChange={(event) => setLineVoiceReference(index, event.target.value === '' ? null : Number(event.target.value))}
+                                  disabled={timingLocked || lineMutationSaving}
+                                  aria-label={`第 ${index + 1} 句的声纹参考`}
+                                  title="选择歌曲中任意一条 LRC 歌词对应的原唱片段作为参考"
+                                >
+                                  <option value="">{project.singer_profile ? `默认：${project.singer_profile.name}` : '默认：本句原唱'}</option>
+                                  {project.segments.map((source, sourceIndex) => source.original.trim() ? (
+                                    <option key={`${source.start}-${sourceIndex}`} value={sourceIndex}>
+                                      {`第 ${sourceIndex + 1} 句 · ${formatLrcTimestamp(source.start)} · ${source.original}`}
+                                    </option>
+                                  ) : null)}
+                                </select>
+                              </div>
+                            </div>
                             <div className={`line-state ${edited ? 'state-changed' : ''}`}><span className="line-change-indicator">{edited ? <WandSparkles size={14} /> : <span className="state-dash" />}</span><button className="line-delete-button" onClick={(event) => { event.stopPropagation(); void deleteLyricsLine(index); }} disabled={timingLocked || lineMutationSaving} aria-label={`删除第 ${index + 1} 行歌词`} title="删除歌词行"><Trash2 size={13} /></button></div>
                           </div>;
                         })}
@@ -1076,13 +1408,33 @@ function App() {
                     </div>
 
                     <section className="panel render-panel">
-                      <div className="render-copy"><div className="step-chip">03 <span>FINAL RENDER</span></div><h2>把修改拼成一首歌</h2><p>原曲伴奏贯穿全曲，未改动的人声保留原唱。</p></div>
-                      <div className="render-controls"><label htmlFor="step-range"><span>扩散步数</span><b>{steps}<small> / 64</small></b></label><input id="step-range" type="range" min="8" max="64" step="4" value={steps} onChange={(event) => setSteps(Number(event.target.value))} /><div className="range-captions"><span>更快</span><span>越高越慢，细节计算越多</span><span>更细</span></div></div>
-                      <div className="render-action">{activeJob?.kind === 'generate_song' && (activeJob.status === 'queued' || activeJob.status === 'running') ? <button className="button button-danger" onClick={cancelGeneration}><Square size={15} fill="currentColor" />停止整曲任务</button> : <button className="button button-primary button-render" onClick={() => void startGeneration()} disabled={changedCount === 0 || timingSaving}><WandSparkles size={17} />开始重唱并拼接<span>{changedCount} 句</span></button>}</div>
+                      <div className="render-copy"><div className="step-chip">03 <span>VOCAL PREVIEW</span></div><h2>先生成改词人声</h2><p>先听整轨改词人声版，满意后再合成到伴奏。</p></div>
+                      <div className="render-controls">
+                        <div className="render-control-group"><label htmlFor="step-range"><span>扩散步数</span><b>{steps}<small> / 64</small></b></label><input id="step-range" type="range" min="8" max="64" step="4" value={steps} onChange={(event) => setSteps(Number(event.target.value))} disabled={generationBusy || vocalPostprocessBusy} /><div className="range-captions"><span>更快</span><span>越高越慢，细节计算越多</span><span>更细</span></div></div>
+                        <div className="render-control-group mix-volume-control"><label htmlFor="accompaniment-volume-range"><span>成片伴奏音量</span><span className="mix-volume-value"><input aria-label="成片伴奏音量百分比" type="number" min="0" max="200" step="1" value={accompanimentVolumePercent} onChange={(event) => setAccompanimentVolumePercent(Math.max(0, Math.min(200, Number(event.target.value) || 0)))} disabled={generationBusy || vocalPostprocessBusy || remixBusy || vocalMixBusy} />%</span></label><input id="accompaniment-volume-range" type="range" min="0" max="200" step="1" value={accompanimentVolumePercent} onChange={(event) => setAccompanimentVolumePercent(Number(event.target.value))} disabled={generationBusy || vocalPostprocessBusy || remixBusy || vocalMixBusy} /><div className="range-captions"><span>0%</span><span>100% 原始音量</span><span>200%</span></div>{accompanimentVolumePercent > 100 && <small className="mix-volume-warning">高于 100% 可能导致峰值削波</small>}{hasGeneratedSong && accompanimentVolumePercent !== (project.last_generation?.accompaniment_volume_percent ?? 100) && <button className="button button-quiet mix-apply-button" onClick={() => void applyAccompanimentVolume()} disabled={vocalPostprocessSettingsChanged || remixBusy || vocalMixBusy || generationBusy || vocalPostprocessBusy || timingSaving || draftSaveStatus !== 'saved'}>{remixBusy ? <LoaderCircle size={12} className="spin" /> : <Volume2 size={12} />}{remixBusy ? '重新混音中…' : '应用到当前成片'}</button>}</div>
+                        <div className="render-control-group vocal-postprocess-controls">
+                          <label className="postprocess-check-label" htmlFor="normalize-vocals"><span><input id="normalize-vocals" type="checkbox" checked={normalizeVocals} onChange={(event) => setNormalizeVocals(event.target.checked)} disabled={generationBusy || vocalPostprocessBusy || vocalMixBusy} />统一人声音量</span>{normalizeVocals && <b>{targetVocalLufs} <small>LUFS</small></b>}</label>
+                          {normalizeVocals && <><input id="target-vocal-lufs" type="range" min="-24" max="-12" step="1" value={targetVocalLufs} onChange={(event) => setTargetVocalLufs(Number(event.target.value))} disabled={generationBusy || vocalPostprocessBusy || vocalMixBusy} /><div className="range-captions"><span>更轻 −24</span><span>更响 −12</span></div></>}
+                          <label htmlFor="denoise-strength"><span>降噪强度</span><b>{denoiseStrength === 0 ? '关闭' : `${denoiseStrength}%`}</b></label>
+                          <input id="denoise-strength" type="range" min="0" max="80" step="5" value={denoiseStrength} onChange={(event) => setDenoiseStrength(Number(event.target.value))} disabled={generationBusy || vocalPostprocessBusy || vocalMixBusy} />
+                          <div className="range-captions"><span>关闭</span><span>仅处理新生成句</span><span>增强</span></div>
+                          <small className="postprocess-note">降噪不会改动保留的原唱段落。</small>
+                          {hasVocalDraft && <button className="button button-quiet mix-apply-button" onClick={() => void reprocessVocalDraft()} disabled={!vocalPostprocessSettingsChanged || vocalPostprocessBusy || generationBusy || vocalMixBusy || timingSaving}>{vocalPostprocessBusy ? <LoaderCircle size={12} className="spin" /> : <RefreshCw size={12} />}重新处理人声版</button>}
+                        </div>
+                      </div>
+                      <div className="render-action">{activeJob && ['generate_song', 'postprocess_vocals'].includes(activeJob.kind) && (activeJob.status === 'queued' || activeJob.status === 'running') ? <button className="button button-danger" onClick={cancelGeneration}><Square size={15} fill="currentColor" />停止当前任务</button> : <button className="button button-primary button-render" onClick={() => void startGeneration()} disabled={changedCount === 0 || timingSaving || generationBusy || vocalPostprocessBusy || vocalMixBusy || remixBusy}><WandSparkles size={17} />生成改词人声<span>{changedCount} 句</span></button>}</div>
                     </section>
 
-                    {activeJob?.kind === 'generate_song' && <JobBanner job={activeJob} onCancel={cancelGeneration} />}
-                    {hasGeneratedSong && <section className="panel final-panel"><div className="final-icon"><Check size={19} /></div><div className="final-title"><span className="micro-label">FINAL MASTER · {project.last_generation?.steps} STEPS</span><b>整曲已完成</b><small>{project.last_generation?.changed_lines} 句重唱{project.last_generation?.pitch_shift ? ` · 旋律 ${project.last_generation.pitch_shift > 0 ? '+' : ''}${project.last_generation.pitch_shift} 半音` : ''} · WAV / 44.1 kHz</small></div><AudioPlayer src={`${projectAsset(project.id, 'final')}?v=${project.last_generation?.created_at}`} durationHint={project.duration} label="整曲成品" variant="master" /><a className="button button-download" href={projectAsset(project.id, 'final')} download><Download size={16} />下载 WAV</a></section>}
+                    {activeJob && ['generate_song', 'postprocess_vocals'].includes(activeJob.kind) && <JobBanner job={activeJob} onCancel={cancelGeneration} />}
+                    {project.vocal_draft && <section className="panel vocal-draft-panel">
+                      <div className="vocal-draft-icon"><Mic2 size={17} /></div>
+                      <div className="final-title vocal-draft-title"><span className="micro-label">VOCAL STEM · {project.vocal_draft.changed_lines} 句重唱</span><b>改词人声版，可独立试听</b><small>{project.vocal_draft.normalize_vocals ? `统一音量 ${project.vocal_draft.target_lufs} LUFS` : '未统一人声音量'} · {project.vocal_draft.denoise_strength ? `降噪 ${project.vocal_draft.denoise_strength}%` : '未降噪'}</small></div>
+                      <AudioPlayer src={`${projectAsset(project.id, 'edited-vocals')}?v=${project.vocal_draft.created_at}`} durationHint={project.duration} label="改词人声版" variant="master" />
+                      <a className="button button-quiet vocal-download" href={projectAsset(project.id, 'edited-vocals')} download><Download size={14} />下载人声 WAV</a>
+                      <button className="button button-primary vocal-mix-button" onClick={() => void mixVocalDraft()} disabled={vocalPostprocessSettingsChanged || generationBusy || vocalPostprocessBusy || vocalMixBusy || remixBusy || timingSaving || draftSaveStatus !== 'saved'} title={vocalPostprocessSettingsChanged ? '先重新处理人声版，再合成到伴奏' : '将当前试听的人声版与伴奏合成'}>{vocalMixBusy ? <LoaderCircle size={13} className="spin" /> : <Volume2 size={14} />}{vocalMixBusy ? '正在合成…' : hasGeneratedSong ? '重新合成到伴奏' : '合成到伴奏'}</button>
+                      {vocalPostprocessSettingsChanged && <small className="vocal-draft-settings-note">后处理选项已改动；请先重新处理并试听。</small>}
+                    </section>}
+                    {hasGeneratedSong && <section className="panel final-panel"><div className="final-icon"><Check size={19} /></div><div className="final-title"><span className="micro-label">FINAL MASTER · {project.last_generation?.steps} STEPS</span><b>整曲已完成</b><small>{project.last_generation?.changed_lines} 句重唱{project.last_generation?.pitch_shift ? ` · 旋律 ${project.last_generation.pitch_shift > 0 ? '+' : ''}${project.last_generation.pitch_shift} 半音` : ''} · 伴奏 {project.last_generation?.accompaniment_volume_percent ?? 100}% · WAV / 44.1 kHz</small></div><AudioPlayer src={`${projectAsset(project.id, 'final')}?v=${project.last_generation?.created_at}`} durationHint={project.duration} label="整曲成品" variant="master" /><a className="button button-download" href={projectAsset(project.id, 'final')} download><Download size={16} />下载 WAV</a></section>}
                   </div>
 
                   <aside className="inspector">

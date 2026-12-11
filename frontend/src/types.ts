@@ -3,6 +3,7 @@ export type Segment = {
   end: number;
   original: string;
   edited: string;
+  voice_reference_index?: number | null;
 };
 
 export type Job = {
@@ -32,7 +33,18 @@ export type Project = {
   duration: number;
   segments: Segment[];
   created_at: string;
-  last_generation: { steps: number; pitch_shift?: number; changed_lines: number; created_at: string } | null;
+  last_generation: { steps: number; pitch_shift?: number; accompaniment_volume_percent?: number; normalize_vocals?: boolean; target_lufs?: number; denoise_strength?: number; changed_lines: number; created_at: string } | null;
+  vocal_draft: {
+    run_id: string;
+    steps: number;
+    pitch_shift?: number;
+    normalize_vocals: boolean;
+    target_lufs: number;
+    denoise_strength: number;
+    suggested_accompaniment_volume_percent?: number;
+    changed_lines: number;
+    created_at: string;
+  } | null;
   latest_previews: Record<string, { lyrics: string; created_at: string }>;
   jobs: Job[];
 };

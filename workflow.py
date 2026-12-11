@@ -44,6 +44,8 @@ import numpy as np
 import soundfile as sf
 import torch
 import torchaudio
+import pyloudnorm as pyln
+from scipy import ndimage, signal
 
 sys.path.insert(0, str(ROOT / "src"))
 
@@ -454,31 +456,44 @@ def _run_plus_inference(
 
 
 def _line_voice_reference(project: dict[str, Any], index: int) -> tuple[Path, str]:
-    """Use the current source lyric line as its own timbre reference by default.
+    """Use a chosen source lyric line as the target's voice reference.
 
-    An explicitly selected singer profile remains the project-wide reference.
-    Projects without an original vocal track (such as standalone MIDI projects)
-    also fall back to their configured reference.
+    Without a per-line selection, an explicitly selected singer profile stays
+    project-wide; otherwise each line uses its own original vocal segment.
     """
     prompt_path = Path(project["prompt_path"])
     prompt_text = str(project["prompt_text"])
-    if project.get("singer_profile"):
-        return prompt_path, prompt_text
-
     segments = project.get("segments", [])
     vocals_path = project.get("vocals_path")
     if index < 0 or index >= len(segments) or not vocals_path:
         return prompt_path, prompt_text
 
     segment = segments[index]
-    original_text = str(segment.get("original", "")).strip()
+    reference_index = segment.get("voice_reference_index")
+    if reference_index is None:
+        if project.get("singer_profile"):
+            return prompt_path, prompt_text
+        reference_index = index
+    try:
+        reference_index = int(reference_index)
+    except (TypeError, ValueError):
+        return prompt_path, prompt_text
+    if reference_index < 0 or reference_index >= len(segments):
+        return prompt_path, prompt_text
+
+    reference_segment = segments[reference_index]
+    original_text = str(reference_segment.get("original", "")).strip()
     if not original_text or not Path(vocals_path).is_file():
         return prompt_path, prompt_text
 
-    reference_path = Path(project["session_dir"]) / "voice_references" / f"line_{index + 1:04d}.wav"
+    reference_path = (
+        Path(project["session_dir"])
+        / "voice_references"
+        / f"line_{index + 1:04d}_ref_{reference_index + 1:04d}.wav"
+    )
     reference_path.parent.mkdir(parents=True, exist_ok=True)
-    start = max(0.0, float(segment["start"]))
-    end = min(float(project["duration"]), float(segment["end"]))
+    start = max(0.0, float(reference_segment["start"]))
+    end = min(float(project["duration"]), float(reference_segment["end"]))
     if end <= start:
         return prompt_path, prompt_text
 
@@ -634,7 +649,12 @@ def prepare_session(
 
 def _write_project(project: dict[str, Any]) -> None:
     path = Path(project["session_dir"]) / "project.json"
-    path.write_text(json.dumps(project, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary_path = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary_path.write_text(json.dumps(project, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 MIDI_MAX_SECTION_SECONDS = 38.0
@@ -1193,11 +1213,15 @@ def generate_line_chunk(
     return output
 
 
-def finalize_song(project: dict[str, Any], run_dir: Path, changed: list[dict[str, Any]]) -> Path:
+def assemble_vocal_stem(
+    project: dict[str, Any],
+    run_dir: Path,
+    changed: list[dict[str, Any]],
+    output_name: str = "yingmusic_vocals_raw.wav",
+) -> Path:
+    """Build a full-length vocal-only track with generated phrases inserted."""
     with sf.SoundFile(project["vocals_path"]) as vocals_file:
         vocals = vocals_file.read(dtype="float32", always_2d=True)
-    with sf.SoundFile(project["accompaniment_path"]) as accompaniment_file:
-        accompaniment = accompaniment_file.read(dtype="float32", always_2d=True)
 
     for item in changed:
         index = int(item["index"])
@@ -1215,8 +1239,149 @@ def finalize_song(project: dict[str, Any], run_dir: Path, changed: list[dict[str
         old_voice = vocals[start:end]
         vocals[start:end] = old_voice * (1.0 - weight[:, None]) + new_voice[:length] * weight[:, None]
 
-    final_mix = np.clip(vocals + accompaniment[: len(vocals)], -1.0, 1.0)
-    output_path = run_dir / "yingmusic_edited_song.wav"
+    output_path = run_dir / output_name
+    sf.write(output_path, np.clip(vocals, -1.0, 1.0), DEMUCS_SAMPLE_RATE, subtype="PCM_16")
+    return output_path
+
+
+def _spectral_denoise(audio: np.ndarray, strength_percent: int) -> np.ndarray:
+    """Apply a conservative spectral gate to one newly generated vocal phrase."""
+    strength = max(0.0, min(100.0, float(strength_percent))) / 100.0
+    if strength <= 0.0 or len(audio) < 2048:
+        return audio.astype(np.float32, copy=True)
+
+    nperseg = 2048
+    hop = 512
+    noverlap = nperseg - hop
+    mono = audio.mean(axis=1).astype(np.float32, copy=False)
+    _, _, profile_spectrum = signal.stft(
+        mono,
+        fs=DEMUCS_SAMPLE_RATE,
+        window="hann",
+        nperseg=nperseg,
+        noverlap=noverlap,
+        boundary="zeros",
+        padded=True,
+    )
+    magnitude = np.abs(profile_spectrum)
+    noise_floor = np.percentile(magnitude, 18, axis=1, keepdims=True)
+    threshold = noise_floor * (1.0 + 2.0 * strength)
+    ratio = (magnitude - noise_floor) / np.maximum(threshold - noise_floor, 1e-8)
+    soft_mask = np.clip(ratio, 0.0, 1.0)
+    minimum_gain = 1.0 - 0.78 * strength
+    mask = minimum_gain + (1.0 - minimum_gain) * soft_mask
+    mask = ndimage.uniform_filter(mask, size=(5, 3), mode="nearest")
+
+    output = np.empty_like(audio, dtype=np.float32)
+    for channel in range(audio.shape[1]):
+        _, _, spectrum = signal.stft(
+            audio[:, channel],
+            fs=DEMUCS_SAMPLE_RATE,
+            window="hann",
+            nperseg=nperseg,
+            noverlap=noverlap,
+            boundary="zeros",
+            padded=True,
+        )
+        _, denoised = signal.istft(
+            spectrum * mask,
+            fs=DEMUCS_SAMPLE_RATE,
+            window="hann",
+            nperseg=nperseg,
+            noverlap=noverlap,
+            input_onesided=True,
+            boundary=True,
+        )
+        if len(denoised) < len(audio):
+            denoised = np.pad(denoised, (0, len(audio) - len(denoised)))
+        output[:, channel] = denoised[: len(audio)]
+    return output
+
+
+def postprocess_vocal_stem(
+    raw_path: Path,
+    run_dir: Path,
+    changed: list[dict[str, Any]],
+    *,
+    normalize_vocals: bool,
+    target_lufs: float,
+    denoise_strength: int,
+    output_name: str,
+) -> Path:
+    """Process only replaced phrases for noise, then set full-stem loudness."""
+    with sf.SoundFile(raw_path) as raw_file:
+        vocals = raw_file.read(dtype="float32", always_2d=True)
+
+    if denoise_strength > 0:
+        for item in changed:
+            segment_start = int(round(float(item["start"]) * DEMUCS_SAMPLE_RATE))
+            segment_end = min(
+                int(round(float(item["end"]) * DEMUCS_SAMPLE_RATE)),
+                len(vocals),
+            )
+            if segment_end <= segment_start:
+                continue
+            vocals[segment_start:segment_end] = _spectral_denoise(
+                vocals[segment_start:segment_end], denoise_strength
+            )
+
+    if normalize_vocals and len(vocals):
+        try:
+            measured_lufs = float(pyln.Meter(DEMUCS_SAMPLE_RATE).integrated_loudness(vocals))
+        except (ValueError, RuntimeError, ZeroDivisionError):
+            measured_lufs = float("nan")
+        if np.isfinite(measured_lufs):
+            gain = 10.0 ** ((float(target_lufs) - measured_lufs) / 20.0)
+            vocals *= gain
+            peak = float(np.max(np.abs(vocals), initial=0.0))
+            peak_limit = 10.0 ** (-1.0 / 20.0)
+            if peak > peak_limit:
+                vocals *= peak_limit / peak
+
+    output_path = run_dir / output_name
+    sf.write(output_path, np.clip(vocals, -1.0, 1.0), DEMUCS_SAMPLE_RATE, subtype="PCM_16")
+    return output_path
+
+
+def mix_vocal_stem(
+    project: dict[str, Any],
+    vocals_path: Path,
+    accompaniment_volume_percent: int = 100,
+    output_name: str = "yingmusic_edited_song.wav",
+) -> Path:
+    """Mix an auditioned vocal stem with the separated accompaniment."""
+    with sf.SoundFile(vocals_path) as vocals_file:
+        vocals = vocals_file.read(dtype="float32", always_2d=True)
+    with sf.SoundFile(project["accompaniment_path"]) as accompaniment_file:
+        accompaniment = accompaniment_file.read(dtype="float32", always_2d=True)
+
+    if accompaniment.shape[1] != vocals.shape[1]:
+        if accompaniment.shape[1] == 1:
+            accompaniment = np.repeat(accompaniment, vocals.shape[1], axis=1)
+        else:
+            accompaniment = accompaniment[:, : vocals.shape[1]]
+    if len(accompaniment) < len(vocals):
+        accompaniment = np.pad(accompaniment, ((0, len(vocals) - len(accompaniment)), (0, 0)))
+    accompaniment_gain = max(0, min(200, int(accompaniment_volume_percent))) / 100.0
+    final_mix = np.clip(vocals + accompaniment[: len(vocals)] * accompaniment_gain, -1.0, 1.0)
+    output_path = Path(vocals_path).parent / output_name
     sf.write(output_path, final_mix, DEMUCS_SAMPLE_RATE, subtype="PCM_16")
     return output_path
+
+
+def finalize_song(
+    project: dict[str, Any],
+    run_dir: Path,
+    changed: list[dict[str, Any]],
+    accompaniment_volume_percent: int = 100,
+    output_name: str = "yingmusic_edited_song.wav",
+) -> Path:
+    """Legacy direct-finalize helper for older runs without a vocal draft."""
+    vocal_path = assemble_vocal_stem(project, run_dir, changed)
+    return mix_vocal_stem(
+        project,
+        vocal_path,
+        accompaniment_volume_percent,
+        output_name,
+    )
 
