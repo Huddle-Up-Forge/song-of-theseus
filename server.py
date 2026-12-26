@@ -11,12 +11,14 @@ import os
 import shutil
 import sqlite3
 import threading
+import time
 import traceback
 import uuid
+import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import model_assets
 
@@ -28,19 +30,21 @@ from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingRes
 from pydantic import BaseModel, Field
 
 import workflow
+import svc_engine
+import take_cache
+import voice_models
 
 
 ROOT = Path(__file__).resolve().parent
 OUTPUT_ROOT = workflow.OUTPUT_ROOT
 DATABASE_PATH = model_assets.DATA_ROOT / "yingstudio.sqlite3"
 FRONTEND_DIST = ROOT / "frontend" / "dist"
-SINGER_LIBRARY_ROOT = model_assets.DATA_ROOT / "singers"
 MAX_UPLOAD_BYTES = 300 * 1024 * 1024
-MAX_SINGER_UPLOAD_BYTES = 100 * 1024 * 1024
 MAX_MODEL_UPLOAD_BYTES = 12 * 1024 * 1024 * 1024
 SUPPORTED_AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg"}
 SUPPORTED_MIDI_EXTENSIONS = {".mid", ".midi"}
 TERMINAL_STATES = {"succeeded", "failed", "canceled"}
+GPU_IDLE_RELEASE_SECONDS = 30
 _LYRICS_DRAFT_SAVE_LOCK = threading.Lock()
 _FINAL_MIX_LOCK = threading.RLock()
 
@@ -49,8 +53,18 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """Commit or roll back a context-managed connection, then close its file handle."""
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 def _connect() -> sqlite3.Connection:
-    connection = sqlite3.connect(DATABASE_PATH, timeout=30)
+    connection = sqlite3.connect(DATABASE_PATH, timeout=30, factory=_ClosingConnection)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
@@ -149,77 +163,20 @@ def _project_dir(project_id: str) -> Path:
     return directory
 
 
-def _singer_dir(singer_id: str) -> Path:
-    directory = (SINGER_LIBRARY_ROOT / singer_id).resolve()
-    if not directory.is_relative_to(SINGER_LIBRARY_ROOT.resolve()):
-        raise HTTPException(status_code=400, detail="歌手资料路径无效。")
-    if not directory.is_dir():
-        raise HTTPException(status_code=404, detail="找不到这个歌手资料。")
-    return directory
+def _use_source_voice(project: dict[str, Any]) -> None:
+    """Migrate old Plus selections in memory. Preserve past exports until a new render."""
+    if not project.pop("singer_profile", None):
+        return
+    project["legacy_voice"] = bool(project.get("vocal_draft") or project.get("last_generation"))
+    project["latest_previews"] = {}
+    project["midi_line_previews"] = {}
+    for field in ("prompt_path", "prompt_text"):
+        project[field] = project.get(f"source_{field}") if project.get("workflow_type") != "midi" else None
 
 
-def _load_singer(singer_id: str) -> dict[str, Any]:
-    directory = _singer_dir(singer_id)
-    metadata_path = directory / "singer.json"
-    try:
-        profile = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=500, detail="歌手资料读取失败。") from exc
-    audio_path = (directory / profile.get("audio_file", "")).resolve()
-    if not audio_path.is_relative_to(directory) or not audio_path.is_file():
-        raise HTTPException(status_code=500, detail="歌手参考音频不存在。")
-    profile["audio_path"] = str(audio_path)
-    return profile
-
-
-def _public_singer(profile: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "id": profile["id"],
-        "name": profile["name"],
-        "reference_text": profile["reference_text"],
-        "duration": profile["duration"],
-        "created_at": profile["created_at"],
-        "updated_at": profile["updated_at"],
-        "audio_url": f"/api/singers/{profile['id']}/audio",
-    }
-
-
-def _list_singers() -> list[dict[str, Any]]:
-    if not SINGER_LIBRARY_ROOT.is_dir():
-        return []
-    profiles: list[dict[str, Any]] = []
-    for metadata_path in SINGER_LIBRARY_ROOT.glob("*/singer.json"):
-        try:
-            profile = _load_singer(metadata_path.parent.name)
-            profiles.append(_public_singer(profile))
-        except HTTPException:
-            continue
-    return sorted(profiles, key=lambda profile: (profile["name"].casefold(), profile["id"]))
-
-
-async def _save_uploaded_singer_audio(audio: UploadFile, destination: Path) -> float:
-    suffix = Path(audio.filename or "reference.wav").suffix.lower()
-    if suffix not in SUPPORTED_AUDIO_EXTENSIONS:
-        raise HTTPException(status_code=415, detail="参考人声仅支持 WAV、MP3、FLAC 或 OGG。")
-    try:
-        data = await audio.read(MAX_SINGER_UPLOAD_BYTES + 1)
-    finally:
-        await audio.close()
-    if not data:
-        raise HTTPException(status_code=422, detail="请选择参考人声文件。")
-    if len(data) > MAX_SINGER_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="参考人声文件不能超过 100 MB。")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_bytes(data)
-    try:
-        duration = float(sf.info(str(destination)).duration)
-    except (OSError, RuntimeError, sf.LibsndfileError) as exc:
-        destination.unlink(missing_ok=True)
-        raise HTTPException(status_code=415, detail="无法解码这段参考人声，请尝试 WAV、MP3、FLAC 或 OGG。") from exc
-    if not 3.0 <= duration <= 20.0:
-        destination.unlink(missing_ok=True)
-        raise HTTPException(status_code=422, detail="参考人声建议 5–7 秒，当前只接受 3–20 秒的片段。")
-    return duration
+def _set_midi_reference(project: dict[str, Any]) -> None:
+    path, text = workflow.midi_reference(Path(project["session_dir"]))
+    project.update(prompt_path=str(path), prompt_text=text, source_prompt_path=str(path), source_prompt_text=text)
 
 
 def _load_project(project_id: str) -> dict[str, Any]:
@@ -228,7 +185,9 @@ def _load_project(project_id: str) -> dict[str, Any]:
     if not metadata_path.is_file():
         raise HTTPException(status_code=409, detail="项目仍在初始化或初始化失败。")
     try:
-        return json.loads(metadata_path.read_text(encoding="utf-8"))
+        project = json.loads(metadata_path.read_text(encoding="utf-8"))
+        _use_source_voice(project)
+        return project
     except (OSError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=500, detail="项目元数据损坏。") from exc
 
@@ -237,7 +196,89 @@ def _save_project(project: dict[str, Any]) -> None:
     workflow._write_project(project)
 
 
-def _create_job(
+def _conversion_source(project: dict[str, Any]) -> tuple[Path, str] | None:
+    if project.get("legacy_voice"):
+        return None
+    root = Path(project["session_dir"]).resolve()
+    if project.get("workflow_type") == "voice":
+        source = project.get("voice_source") or {}
+        path, version = source.get("path"), source.get("version")
+    elif project.get("workflow_type") == "midi":
+        source = project.get("midi_vocal_source")
+        if not source and project.get("last_generation"):
+            # Older MIDI outputs contain vocals only.
+            old = project["last_generation"]
+            source = {"path": old.get("path"), "version": old.get("path")}
+        if not source:
+            return None
+        path, version = source.get("path"), source.get("version")
+    else:
+        draft = project.get("vocal_draft") or {}
+        if draft and not draft.get("generated_only"):
+            return None
+        # A lyric project must use its rendered stem even when every line
+        # matches the original. Only lyric-free projects can convert directly.
+        if not draft and project.get("segments"):
+            return None
+        path = draft.get("path") if draft else project.get("vocals_path")
+        version = path
+    if not path or not version:
+        return None
+    resolved = Path(path).resolve()
+    return (resolved, str(version)) if resolved.is_relative_to(root) and resolved.is_file() else None
+
+
+def _conversion_ranges(project: dict) -> list[tuple[int, int]]:
+    """Use the original render's sample positions, never a subsequently edited LRC."""
+    if project.get("workflow_type") == "voice":
+        return []
+    if project.get("workflow_type") == "midi":
+        source = project.get("midi_vocal_source") or {}
+        if "ranges" in source:
+            return source["ranges"]
+        lines = project.get("midi_lyrics") or project.get("segments") or []
+        return _midi_ranges(lines, bool(project.get("midi_lyrics")))
+    takes = take_cache.active_takes(project)
+    ranges = []
+    for item in takes:
+        row = item if "start" in item and "end" in item else project["segments"][item["index"]]
+        ranges.append((int(row["start"] * workflow.DEMUCS_SAMPLE_RATE), int(row["end"] * workflow.DEMUCS_SAMPLE_RATE)))
+    return sorted(ranges)
+
+
+def _midi_ranges(rows: list[dict], lyric_mode: bool) -> list[tuple[int, int]]:
+    rate = workflow.MIDI_SAMPLE_RATE
+    ranges = []
+    cursor = 0
+    for row in rows:
+        if lyric_mode:
+            start, end = round(row["start"] * rate), round(row["end"] * rate)
+        else:
+            start, end = cursor, cursor + max(1, round((row["end"] - row["start"]) * rate))
+            cursor = end
+        if row.get("has_notes", True):
+            ranges.append((start, end))
+    return ranges
+
+
+def _public_conversion(project: dict[str, Any]) -> dict[str, Any] | None:
+    conversion, source = project.get("voice_conversion"), _conversion_source(project)
+    if not conversion or not source or conversion.get("source_version") != source[1]:
+        return None
+    path = Path(conversion["path"]).resolve()
+    if not path.is_relative_to(Path(project["session_dir"]).resolve()) or not path.is_file():
+        return None
+    return {key: conversion.get(key) for key in ("id", "voice_model_id", "voice_name", "speaker", "semitones", "device", "chunk_seconds", "chunk_mode", "created_at")}
+
+
+def _converted_path(project: dict[str, Any]) -> Path:
+    if not _public_conversion(project):
+        raise HTTPException(status_code=409, detail="请先转换当前版本的人声。")
+    return Path(project["voice_conversion"]["path"]).resolve()
+
+
+def _insert_job(
+    connection: sqlite3.Connection,
     project_id: str,
     kind: str,
     payload: dict[str, Any],
@@ -250,25 +291,20 @@ def _create_job(
 ) -> str:
     identifier = job_id or uuid.uuid4().hex
     now = _now()
+    connection.execute(
+        "INSERT INTO jobs(id,project_id,parent_id,kind,queueable,priority,payload_json,status,progress,label,created_at,updated_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            identifier, project_id, parent_id, kind, int(queueable), priority,
+            json.dumps(payload, ensure_ascii=False), "queued", 0.0, label, now, now,
+        ),
+    )
+    return identifier
+
+
+def _create_job(project_id: str, kind: str, payload: dict[str, Any], **options: Any) -> str:
     with _connect() as connection:
-        connection.execute(
-            "INSERT INTO jobs(id,project_id,parent_id,kind,queueable,priority,payload_json,status,progress,label,created_at,updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                identifier,
-                project_id,
-                parent_id,
-                kind,
-                int(queueable),
-                priority,
-                json.dumps(payload, ensure_ascii=False),
-                "queued",
-                0.0,
-                label,
-                now,
-                now,
-            ),
-        )
+        identifier = _insert_job(connection, project_id, kind, payload, **options)
     _SCHEDULER.wake()
     return identifier
 
@@ -325,7 +361,7 @@ class TaskScheduler:
             self._stopping = True
             self._condition.notify_all()
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=3)
+            self._thread.join(timeout=15)
 
     def wake(self) -> None:
         with self._condition:
@@ -366,25 +402,32 @@ class TaskScheduler:
 
     def _run(self) -> None:
         print("Song of Theseus scheduler started (one GPU worker).", flush=True)
-        while True:
-            if self._stopping:
-                return
-            task = self._claim()
-            if task is None:
-                with self._condition:
-                    self._condition.wait(timeout=1.0)
-                continue
-            try:
-                self._dispatch(task)
-            except Exception as exc:
-                traceback.print_exc()
-                message = str(exc).strip() or type(exc).__name__
-                _update_job(task["id"], status="failed", progress=1.0, label="任务失败", error=message)
-                parent_id = task.get("parent_id")
-                if parent_id:
-                    self._fail_song(parent_id, message)
-                elif task["kind"] == "prepare":
-                    _update_project_status(task["project_id"], "failed")
+        last_activity: float | None = None
+        try:
+            while not self._stopping:
+                task = self._claim()
+                if task is None:
+                    if last_activity is not None and time.monotonic() - last_activity >= GPU_IDLE_RELEASE_SECONDS:
+                        workflow.release_inference_gpu()
+                        last_activity = None
+                    with self._condition:
+                        self._condition.wait(timeout=1.0)
+                    continue
+                try:
+                    self._dispatch(task)
+                except Exception as exc:
+                    traceback.print_exc()
+                    message = str(exc).strip() or type(exc).__name__
+                    _update_job(task["id"], status="failed", progress=1.0, label="任务失败", error=message)
+                    parent_id = task.get("parent_id")
+                    if parent_id:
+                        self._fail_song(parent_id, message)
+                    elif task["kind"] == "prepare":
+                        _update_project_status(task["project_id"], "failed")
+                finally:
+                    last_activity = time.monotonic()
+        finally:
+            workflow.release_inference_gpu()
 
     def _dispatch(self, task: dict[str, Any]) -> None:
         handlers = {
@@ -396,11 +439,63 @@ class TaskScheduler:
             "generate_line": self._generate_line,
             "finalize": self._finalize,
             "postprocess_vocals": self._postprocess_vocals,
+            "voice_conversion": self._voice_conversion,
         }
         handler = handlers.get(task["kind"])
         if not handler:
             raise RuntimeError(f"Unknown queued task type: {task['kind']}")
         handler(task)
+
+    def _voice_conversion(self, task: dict[str, Any]) -> None:
+        project_id, payload = task["project_id"], task["payload"]
+        project = _load_project(project_id)
+        source = _conversion_source(project)
+        if not source or source[1] != payload["source_version"]:
+            raise RuntimeError("人声来源已更新，请重新提交转换。")
+        model = voice_models.load_model(payload["voice_model_id"])
+        self._progress(task["id"], 0.01, "正在释放歌声生成模型的显存")
+        workflow.release_inference_gpu()
+        output_dir = _project_dir(project_id) / "voice_conversions"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output = output_dir / f"{uuid.uuid4().hex}.wav"
+
+        def canceled() -> bool:
+            current = _get_job(task["id"])
+            return self._stopping or bool(current and current.get("cancel_requested"))
+
+        try:
+            ranges = _conversion_ranges(project) if payload.get("chunk_mode") == "phrases" else []
+            if payload.get("chunk_mode") == "phrases" and not ranges:
+                raise RuntimeError("找不到生成时的分句，请重新拼接或选择固定秒数。")
+            completed = svc_engine.run_conversion(
+                source[0], output, voice_models.model_dir(model["id"]), payload["speaker"],
+                int(payload["semitones"]), payload["device"], int(payload["chunk_seconds"]),
+                lambda fraction, label: self._progress(task["id"], 0.02 + 0.97 * fraction, label), canceled,
+                **({"phrase_ranges": ranges} if ranges else {}),
+            )
+            if not completed or canceled():
+                output.unlink(missing_ok=True)
+                _update_job(task["id"], status="canceled", progress=1.0, label="人声转换已取消")
+                return
+            with _FINAL_MIX_LOCK:
+                latest = _load_project(project_id)
+                latest_source = _conversion_source(latest)
+                if not latest_source or latest_source[1] != payload["source_version"]:
+                    output.unlink(missing_ok=True)
+                    raise RuntimeError("人声来源已变化，本次转换结果未应用。")
+                latest["voice_conversion"] = {
+                    "id": output.stem, "path": str(output), "source_version": payload["source_version"],
+                    "voice_model_id": model["id"], "voice_name": model["name"],
+                    "speaker": payload["speaker"], "semitones": payload["semitones"], "created_at": _now(),
+                    "device": payload["device"], "chunk_seconds": payload["chunk_seconds"],
+                    "chunk_mode": payload.get("chunk_mode", "fixed"),
+                }
+                _save_project(latest)
+            _update_job(task["id"], status="succeeded", progress=1.0, label="转换人声已就绪，可独立试听",
+                        result={"asset_url": f"/api/projects/{project_id}/assets/converted-vocals"})
+        except Exception:
+            output.unlink(missing_ok=True)
+            raise
 
     def _progress(self, task_id: str, fraction: float, label: str) -> None:
         _update_job(task_id, progress=max(0.0, min(0.99, fraction)), label=label)
@@ -415,17 +510,6 @@ class TaskScheduler:
             Path(payload["original_path"]),
             payload["lrc_text"],
             lambda fraction, label: self._progress(task["id"], fraction, label),
-            singer_reference_path=(
-                Path(payload["singer_profile"]["audio_path"])
-                if payload.get("singer_profile")
-                else None
-            ),
-            singer_reference_text=(
-                payload["singer_profile"]["reference_text"]
-                if payload.get("singer_profile")
-                else None
-            ),
-            singer_profile=payload.get("singer_profile"),
         )
         project["created_at"] = payload.get("created_at")
         project["title"] = payload.get("title") or project.get("title") or Path(project["original_path"]).stem
@@ -444,137 +528,75 @@ class TaskScheduler:
         )
 
     def _generate_midi_song(self, task: dict[str, Any]) -> None:
-        project_id = task["project_id"]
+        project_id, payload = task["project_id"], task["payload"]
         project = _load_project(project_id)
-        payload = task["payload"]
-        if payload.get("lines"):
-            self._generate_midi_lyric_song(task, project, payload)
-            return
+        _set_midi_reference(project)
+        lyric_mode = bool(payload.get("lines"))
+        rows = payload.get("lines") or project["segments"]
+        line_project = {**project, "segments": rows}
         run_dir = _project_dir(project_id) / "generations" / payload["run_id"]
         run_dir.mkdir(parents=True, exist_ok=True)
-        lyrics = payload["lyrics"]
-        total = len(project["segments"])
-        generated_count = 0
-
-        for index, (segment, text) in enumerate(zip(project["segments"], lyrics)):
+        generated = reused = 0
+        for index, row in enumerate(rows):
             current = _get_job(task["id"])
             if current and current.get("cancel_requested"):
-                _update_job(task["id"], status="canceled", progress=current["progress"], label="已在当前 MIDI 片段结束后停止")
+                _update_job(task["id"], status="canceled", progress=current["progress"], label="已停止生成 MIDI 歌声")
                 return
-            if not segment.get("has_notes"):
-                self._progress(task["id"], (index + 1) / max(1, total) * 0.9, f"第 {index + 1}/{total} 段为休止，保留静音")
+            if not row.get("has_notes", lyric_mode):
+                continue
+            lyrics = row["lyrics"] if lyric_mode else payload["lyrics"][index]
+            signature = take_cache.key(project, row, lyrics, payload["steps"], payload["pitch_shift"])
+            frames = max(1, round((row["end"] - row["start"]) * workflow.MIDI_SAMPLE_RATE))
+            path = run_dir / f"section_{index + 1:03d}.npy"
+            if not payload.get("force_regenerate") and take_cache.reuse(project, signature, path, frames):
+                reused += 1
                 continue
 
-            def on_progress(fraction: float, label: str, *, section_index: int = index) -> None:
-                overall = (section_index + max(0.0, min(0.9, fraction))) / max(1, total) * 0.9
-                self._progress(task["id"], overall, label)
+            def on_progress(fraction: float, label: str, *, position: int = index) -> None:
+                self._progress(task["id"], (position + fraction) / len(rows) * 0.9, label)
 
-            workflow.generate_midi_segment(
-                project,
-                index,
-                text,
-                int(payload["steps"]),
-                int(payload["pitch_shift"]),
-                run_dir,
-                on_progress,
+            path = workflow.generate_midi_segment(
+                line_project, index, lyrics, payload["steps"], payload["pitch_shift"], run_dir, on_progress,
             )
-            generated_count += 1
-            self._progress(task["id"], (index + 1) / max(1, total) * 0.9, f"已完成 MIDI 片段 {index + 1}/{total}")
+            take_cache.store(project, signature, path)
+            generated += 1
+            self._progress(task["id"], (index + 1) / len(rows) * 0.9, f"已生成 {generated} 句 · 复用 {reused} 句")
 
         current = _get_job(task["id"])
         if current and current.get("cancel_requested"):
-            _update_job(task["id"], status="canceled", progress=current["progress"], label="已取消；尚未拼接整曲")
+            _update_job(task["id"], status="canceled", progress=current["progress"], label="已停止拼接")
             return
 
         self._progress(task["id"], 0.94, "正在按 MIDI 时间顺序拼接歌声")
-        final_path = workflow.finalize_midi_song(project, run_dir)
-        project["last_generation"] = {
-            "path": str(final_path),
-            "steps": int(payload["steps"]),
-            "pitch_shift": int(payload["pitch_shift"]),
-            "changed_lines": generated_count,
-            "created_at": _now(),
-        }
-        for index, text in enumerate(lyrics):
-            project["segments"][index]["edited"] = text
-        _save_project(project)
+        final_path = (workflow.finalize_midi_lyric_song(project, rows, run_dir) if lyric_mode
+                      else workflow.finalize_midi_song(project, run_dir))
+        with _FINAL_MIX_LOCK:
+            latest = _load_project(project_id)
+            _set_midi_reference(latest)
+            latest.pop("legacy_voice", None)
+            latest["last_generation"] = {
+                "path": str(final_path), "steps": payload["steps"], "pitch_shift": payload["pitch_shift"],
+                "changed_lines": generated + reused, "created_at": _now(),
+            }
+            latest["midi_vocal_source"] = {
+                "path": str(final_path), "version": uuid.uuid4().hex, "ranges": _midi_ranges(rows, lyric_mode),
+            }
+            latest["voice_conversion"] = None
+            latest["midi_mix"] = None
+            latest["midi_lyrics"] = [
+                {field: line[field] for field in ("index", "start", "end", "lyrics")} for line in rows
+            ] if lyric_mode else []
+            _save_project(latest)
         _update_job(
-            task["id"],
-            status="succeeded",
-            progress=1.0,
-            label=f"MIDI 歌曲拼接完成 · {generated_count} 段 · {payload['steps']} 步",
-            result={"asset_url": f"/api/projects/{project_id}/assets/final"},
-        )
-
-    def _generate_midi_lyric_song(
-        self,
-        task: dict[str, Any],
-        project: dict[str, Any],
-        payload: dict[str, Any],
-    ) -> None:
-        project_id = task["project_id"]
-        lines = payload["lines"]
-        line_project = {**project, "segments": lines}
-        run_dir = _project_dir(project_id) / "generations" / payload["run_id"]
-        run_dir.mkdir(parents=True, exist_ok=True)
-        total = len(lines)
-        generated_count = 0
-
-        for index, line in enumerate(lines):
-            current = _get_job(task["id"])
-            if current and current.get("cancel_requested"):
-                _update_job(task["id"], status="canceled", progress=current["progress"], label="已在当前歌词句结束后停止")
-                return
-            if not line.get("has_notes", True):
-                self._progress(task["id"], (index + 1) / max(1, total) * 0.9, f"第 {index + 1}/{total} 句没有 MIDI 音符，保留静音")
-                continue
-
-            def on_progress(fraction: float, label: str, *, line_index: int = index) -> None:
-                overall = (line_index + max(0.0, min(0.9, fraction))) / max(1, total) * 0.9
-                self._progress(task["id"], overall, f"第 {line_index + 1}/{total} 句 · {label}")
-
-            workflow.generate_midi_segment(
-                line_project,
-                index,
-                line["lyrics"],
-                int(payload["steps"]),
-                int(payload["pitch_shift"]),
-                run_dir,
-                on_progress,
-            )
-            generated_count += 1
-            self._progress(task["id"], (index + 1) / max(1, total) * 0.9, f"已完成歌词句 {index + 1}/{total}")
-
-        current = _get_job(task["id"])
-        if current and current.get("cancel_requested"):
-            _update_job(task["id"], status="canceled", progress=current["progress"], label="已取消；尚未拼接整曲")
-            return
-
-        self._progress(task["id"], 0.94, "正在按 MIDI 音符起点拼接歌声")
-        final_path = workflow.finalize_midi_lyric_song(project, lines, run_dir)
-        project["last_generation"] = {
-            "path": str(final_path),
-            "steps": int(payload["steps"]),
-            "pitch_shift": int(payload["pitch_shift"]),
-            "changed_lines": generated_count,
-            "created_at": _now(),
-        }
-        project["midi_lyrics"] = [
-            {key: line[key] for key in ("index", "start", "end", "lyrics")}
-            for line in lines
-        ]
-        _save_project(project)
-        _update_job(
-            task["id"],
-            status="succeeded",
-            progress=1.0,
-            label=f"LRC 逐句 MIDI 歌声拼接完成 · {generated_count} 句 · {payload['steps']} 步",
+            task["id"], status="succeeded", progress=1.0,
+            label=f"MIDI 歌声已拼接 · 新生成 {generated} 句 · 复用 {reused} 句",
             result={"asset_url": f"/api/projects/{project_id}/assets/final"},
         )
 
     def _preview_midi_line(self, task: dict[str, Any]) -> None:
         payload = task["payload"]
         project = _load_project(task["project_id"])
+        _set_midi_reference(project)
         session_dir = _project_dir(task["project_id"])
         preview_id = payload["preview_id"]
         staging_dir = session_dir / "previews" / f"midi_work_{preview_id}"
@@ -592,16 +614,20 @@ class TaskScheduler:
         preview_name = f"midi_line_{preview_id}.wav"
         preview_path = session_dir / "previews" / preview_name
         shutil.move(str(path), str(preview_path))
+        signature = take_cache.key(project, payload, payload["lyrics"], payload["steps"], payload["pitch_shift"])
+        take_cache.store(project, signature, staging_dir / "section_001.npy")
         shutil.rmtree(staging_dir, ignore_errors=True)
-        project.setdefault("midi_line_previews", {})[preview_id] = {
-            "path": f"previews/{preview_name}",
-            "lyrics": payload["lyrics"],
-            "start": float(payload["start"]),
-            "end": float(payload["end"]),
-            "line_index": int(payload["index"]),
-            "created_at": _now(),
-        }
-        _save_project(project)
+        with _FINAL_MIX_LOCK:
+            project = _load_project(task["project_id"])
+            project.setdefault("midi_line_previews", {})[preview_id] = {
+                "path": f"previews/{preview_name}",
+                "lyrics": payload["lyrics"],
+                "start": float(payload["start"]),
+                "end": float(payload["end"]),
+                "line_index": int(payload["index"]),
+                "created_at": _now(),
+            }
+            _save_project(project)
         _update_job(
             task["id"],
             status="succeeded",
@@ -624,12 +650,17 @@ class TaskScheduler:
             lambda fraction, label: self._progress(task["id"], fraction, label),
             int(payload.get("pitch_shift", 0)),
         )
-        project.setdefault("latest_previews", {})[str(payload["index"])] = {
-            "path": path.name,
-            "lyrics": payload["lyrics"],
-            "created_at": _now(),
-        }
-        _save_project(project)
+        index = int(payload["index"])
+        signature = take_cache.key(project, project["segments"][index], payload["lyrics"],
+                                   payload["steps"], payload.get("pitch_shift", 0))
+        take_cache.store(project, signature, path.with_suffix(".npy"))
+        with _FINAL_MIX_LOCK:
+            latest = _load_project(task["project_id"])
+            latest.setdefault("latest_previews", {})[str(index)] = {
+                "path": path.name, "lyrics": payload["lyrics"], "created_at": _now(),
+                "signature": signature, "steps": payload["steps"], "pitch_shift": payload.get("pitch_shift", 0),
+            }
+            _save_project(latest)
         _update_job(
             task["id"],
             status="succeeded",
@@ -695,6 +726,10 @@ class TaskScheduler:
             _update_job(parent_id, status="running", progress=parent_fraction, label=label)
 
         run_dir = _project_dir(task["project_id"]) / "generations" / payload["run_id"]
+        signature = take_cache.key(project, project["segments"][index], payload["lyrics"],
+                                   payload["steps"], payload.get("pitch_shift", 0))
+        if payload.get("signature", signature) != signature:
+            raise RuntimeError("唱句参考或时间已变化，请按最新歌词重新拼接。")
         path = workflow.generate_line_chunk(
             project,
             index,
@@ -704,6 +739,7 @@ class TaskScheduler:
             on_progress,
             int(payload.get("pitch_shift", 0)),
         )
+        take_cache.store(project, signature, path)
         _update_job(
             task["id"],
             status="succeeded",
@@ -774,30 +810,35 @@ class TaskScheduler:
             denoise_strength=denoise_strength,
             output_name="yingmusic_edited_vocals.wav",
         )
-        project["vocal_draft"] = {
-            "path": str(vocal_path),
-            "raw_path": str(raw_vocals_path),
-            "run_id": manifest.get("run_id"),
-            "steps": manifest["steps"],
-            "pitch_shift": manifest.get("pitch_shift", 0),
-            "normalize_vocals": normalize_vocals,
-            "target_lufs": target_lufs,
-            "denoise_strength": denoise_strength,
-            "suggested_accompaniment_volume_percent": int(manifest.get("accompaniment_volume_percent", 100)),
-            "changed_lines": len(manifest["changed"]),
-            "created_at": _now(),
-        }
-        project["last_generation"] = None
-        for item in manifest["changed"]:
-            project["segments"][item["index"]]["edited"] = item["lyrics"]
-        _save_project(project)
+        with _FINAL_MIX_LOCK:
+            project = _load_project(task["project_id"])
+            for item in changed:
+                row = project["segments"][item["index"]]
+                if item.get("signature") and item["signature"] != take_cache.key(
+                    project, row, row["edited"], manifest["steps"], manifest["pitch_shift"]
+                ):
+                    raise RuntimeError("歌词或时间已更新，已保留生成片段，请按最新歌词重新拼接。")
+            project.pop("legacy_voice", None)
+            project["vocal_draft"] = {
+                "path": str(vocal_path), "raw_path": str(raw_vocals_path),
+                "generated_only": True, "run_id": manifest.get("run_id"),
+                "steps": manifest["steps"], "pitch_shift": manifest.get("pitch_shift", 0),
+                "normalize_vocals": normalize_vocals, "target_lufs": target_lufs, "denoise_strength": denoise_strength,
+                "suggested_accompaniment_volume_percent": int(manifest.get("accompaniment_volume_percent", 100)),
+                "changed_lines": len(changed), "created_at": _now(),
+                "takes": [{"index": item["index"], "start": item["start"], "end": item["end"]} for item in changed],
+            }
+            project["last_generation"] = None
+            project["voice_conversion"] = None
+            _save_project(project)
+        reused = manifest.get("reused_lines", 0)
         result = {"asset_url": f"/api/projects/{task['project_id']}/assets/edited-vocals"}
         _update_job(task["id"], status="succeeded", progress=1.0, label="改词人声版已就绪")
         _update_job(
             parent_id,
             status="succeeded",
             progress=1.0,
-            label=f"改词人声版已就绪 · {len(manifest['changed'])} 句 · 可试听后合成",
+            label=f"人声已拼接 · 新生成 {len(changed) - reused} 句 · 复用 {reused} 句",
             result=result,
         )
 
@@ -831,6 +872,14 @@ class TaskScheduler:
             }
             for item in manifest.get("changed", [])
         ]
+        if not draft.get("generated_only"):
+            if not changed or any(not (run_dir / f"line_{int(item['index']) + 1:04d}.npy").is_file()
+                                  for item in changed):
+                raise RuntimeError("旧版工程缺少重唱片段，请重新生成改词人声。")
+            _update_job(task["id"], progress=0.05, label="正在按时间轴重拼已生成的唱句")
+            raw_path = workflow.assemble_vocal_stem(
+                project, run_dir, changed, output_name="yingmusic_generated_only_raw.wav"
+            )
         output_name = f"yingmusic_edited_vocals_{uuid.uuid4().hex[:8]}.wav"
         _update_job(task["id"], progress=0.1, label="正在应用人声音量与降噪设置")
         output_path = workflow.postprocess_vocal_stem(
@@ -855,6 +904,8 @@ class TaskScheduler:
             raise RuntimeError("改词人声版已被新任务替换，本次后处理结果已丢弃。")
         latest_draft.update({
             "path": str(output_path),
+            "raw_path": str(raw_path),
+            "generated_only": True,
             "normalize_vocals": bool(payload["normalize_vocals"]),
             "target_lufs": float(payload["target_lufs"]),
             "denoise_strength": int(payload["denoise_strength"]),
@@ -862,6 +913,7 @@ class TaskScheduler:
         })
         latest["vocal_draft"] = latest_draft
         latest["last_generation"] = None
+        latest["voice_conversion"] = None
         _save_project(latest)
         _update_job(
             task["id"],
@@ -941,6 +993,7 @@ class AlignedPreviewRequest(BaseModel):
 
 class GenerateRequest(BaseModel):
     lines: list[LineEdit]
+    force_regenerate: bool = False
     steps: int = Field(default=32, ge=8, le=64, multiple_of=4)
     pitch_shift: int = Field(default=0, ge=-12, le=12)
     accompaniment_volume_percent: int = Field(default=100, ge=0, le=200)
@@ -957,10 +1010,27 @@ class VocalPostprocessRequest(BaseModel):
 
 class VocalMixRequest(BaseModel):
     accompaniment_volume_percent: int = Field(default=100, ge=0, le=200)
+    use_converted: bool = False
+    use_full_song_accompaniment: bool = False
+
+
+class VoiceConversionRequest(BaseModel):
+    voice_model_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    speaker: str = Field(min_length=1, max_length=100)
+    semitones: int = Field(default=0, ge=-12, le=12)
+    device: Literal["auto", "cuda", "cpu"] = "auto"
+    chunk_mode: Literal["auto", "phrases", "fixed"] = "auto"
+    chunk_seconds: Literal[4, 8, 12] = 8
+
+
+class MidiMixRequest(BaseModel):
+    accompaniment_volume_percent: int = Field(default=100, ge=0, le=200)
+    use_converted: bool = False
 
 
 class RemixRequest(BaseModel):
     accompaniment_volume_percent: int = Field(ge=0, le=200)
+    use_full_song_accompaniment: bool | None = None
 
 
 class TimingUpdate(BaseModel):
@@ -984,10 +1054,6 @@ class WorkspaceRename(BaseModel):
     title: str = Field(min_length=1, max_length=100)
 
 
-class SingerSelection(BaseModel):
-    singer_id: str | None = None
-
-
 class MidiTrackSelection(BaseModel):
     track_index: int = Field(ge=0)
 
@@ -1005,6 +1071,7 @@ class MidiLinePreviewRequest(MidiLyricLineRequest):
 
 
 class MidiGenerateRequest(BaseModel):
+    force_regenerate: bool = False
     lyrics: list[str] | None = Field(default=None, min_length=1, max_length=100)
     lines: list[MidiLyricLineRequest] | None = Field(default=None, min_length=1, max_length=1000)
     steps: int = Field(default=32, ge=8, le=64, multiple_of=4)
@@ -1023,6 +1090,7 @@ class MidiLyricsDraftLine(BaseModel):
     original: str = Field(max_length=500)
     edited: str = Field(max_length=500)
     startOverride: float | None = Field(default=None, ge=0)
+    allocationUnits: int | None = Field(default=None, ge=0, le=500)
 
 
 class MidiWorkspaceDraftUpdate(BaseModel):
@@ -1112,13 +1180,12 @@ def list_workspaces() -> list[dict[str, Any]]:
             project = json.loads(project_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        is_midi = project.get("workflow_type") == "midi"
-        source_name = (
-            project.get("midi_filename", "旋律 MIDI")
-            if is_midi
-            else Path(project.get("original_path", "原曲音频")).name
-        )
-        singer = project.get("singer_profile") or {}
+        kind = project.get("workflow_type", "rewrite")
+        is_midi = kind == "midi"
+        source_name = (project.get("voice_filename", "人声音频") if kind == "voice" else
+                       project.get("midi_filename", "旋律 MIDI") if is_midi else
+                       Path(project.get("original_path", "原曲音频")).name)
+        conversion = project.get("voice_conversion") or {}
         last_generation = project.get("last_generation")
         file_activity = datetime.fromtimestamp(
             project_path.stat().st_mtime, timezone.utc
@@ -1127,14 +1194,14 @@ def list_workspaces() -> list[dict[str, Any]]:
         workspaces.append(
             {
                 "id": row["id"],
-                "workflow_type": "midi" if is_midi else "rewrite",
+                "workflow_type": kind if kind in ("midi", "voice") else "rewrite",
                 "title": project.get("title") or source_name or ("MIDI 填词" if is_midi else "逐句改唱"),
                 "status": row["status"],
                 "duration": float(row["duration"]),
                 "line_count": len(project.get("segments", [])),
                 "created_at": row["created_at"],
                 "updated_at": updated_at,
-                "singer_name": singer.get("name"),
+                "singer_name": conversion.get("voice_name"),
                 "last_generation": (
                     {
                         "steps": last_generation.get("steps"),
@@ -1191,7 +1258,7 @@ def duplicate_workspace(project_id: str) -> dict[str, Any]:
         shutil.copytree(
             source_dir,
             duplicate_dir,
-            ignore=shutil.ignore_patterns("generations", "previews", "voice_references"),
+            ignore=shutil.ignore_patterns("generations", "previews", "voice_references", "voice_conversions", "midi_mixes", "voice_mixes"),
         )
     except OSError as exc:
         shutil.rmtree(duplicate_dir, ignore_errors=True)
@@ -1215,9 +1282,10 @@ def duplicate_workspace(project_id: str) -> dict[str, Any]:
     created_at = _now()
     duplicate = remap_paths(copy.deepcopy(project))
     source_title = project.get("title") or (
+        Path(project.get("voice_filename", "人声转换")).stem
+        if project.get("workflow_type") == "voice" else
         Path(project.get("midi_filename", "MIDI 填词")).stem
-        if project.get("workflow_type") == "midi"
-        else Path(project.get("original_path", "逐句改唱")).stem
+        if project.get("workflow_type") == "midi" else Path(project.get("original_path", "逐句改唱")).stem
     )
     suffix = "（副本）"
     duplicate.update({
@@ -1228,6 +1296,10 @@ def duplicate_workspace(project_id: str) -> dict[str, Any]:
         "status": "ready",
         "last_generation": None,
         "vocal_draft": None,
+        "midi_vocal_source": None,
+        "voice_conversion": None,
+        "midi_mix": None,
+        "legacy_voice": False,
         "latest_previews": {},
         "midi_line_previews": {},
     })
@@ -1263,18 +1335,17 @@ def duplicate_workspace(project_id: str) -> dict[str, Any]:
         shutil.rmtree(duplicate_dir, ignore_errors=True)
         raise
 
-    is_midi = duplicate.get("workflow_type") == "midi"
-    singer = duplicate.get("singer_profile") or {}
+    kind = duplicate.get("workflow_type", "rewrite")
     return {
         "id": duplicate_id,
-        "workflow_type": "midi" if is_midi else "rewrite",
+        "workflow_type": kind if kind in ("midi", "voice") else "rewrite",
         "title": duplicate["title"],
         "status": "ready",
         "duration": float(duplicate["duration"]),
         "line_count": len(duplicate.get("segments", [])),
         "created_at": created_at,
         "updated_at": created_at,
-        "singer_name": singer.get("name"),
+        "singer_name": None,
         "last_generation": None,
     }
 
@@ -1321,99 +1392,302 @@ def delete_workspace(project_id: str) -> dict[str, str]:
     return {"id": project_id, "status": "deleted"}
 
 
-@app.get("/api/singers")
-def list_singer_profiles() -> list[dict[str, Any]]:
-    return _list_singers()
+@app.get("/api/voice-conversion/setup")
+def voice_conversion_setup() -> dict[str, Any]:
+    return svc_engine.setup_state()
 
 
-@app.get("/api/singers/{singer_id}/audio")
-def get_singer_audio(singer_id: str) -> FileResponse:
-    profile = _load_singer(singer_id)
-    return FileResponse(
-        profile["audio_path"],
-        media_type=mimetypes.guess_type(profile["audio_path"])[0] or "application/octet-stream",
-        headers={"Cache-Control": "no-store"},
-    )
+def _public_voice_project(project: dict[str, Any]) -> dict[str, Any]:
+    generation = project.get("last_generation")
+    return {"id": project["id"], "title": project.get("title"), "workflow_type": "voice",
+            "duration": project["duration"], "voice_filename": project.get("voice_filename"),
+            "voice_conversion": _public_conversion(project),
+            "last_generation": {key: generation.get(key) for key in (
+                "created_at", "steps", "changed_lines", "voice_converted", "voice_conversion_id", "accompaniment_volume_percent"
+            )} if generation else None,
+            "accompaniment_name": (project.get("voice_accompaniment") or {}).get("name"),
+            "jobs": list_jobs(project["id"])}
 
 
-@app.post("/api/singers")
-async def create_singer_profile(
-    name: str = Form(...),
-    reference_text: str = Form(...),
-    audio: UploadFile = File(...),
+@app.get("/api/voice-projects/{project_id}")
+def get_voice_project(project_id: str) -> dict[str, Any]:
+    project = _load_project(project_id)
+    if project.get("workflow_type") != "voice":
+        raise HTTPException(status_code=404, detail="找不到这个人声工作区。")
+    return _public_voice_project(project)
+
+
+@app.post("/api/voice-projects")
+async def create_voice_project(file: UploadFile = File(...)) -> dict[str, Any]:
+    filename = Path(file.filename or "").name
+    suffix = Path(filename).suffix.lower()
+    if suffix not in SUPPORTED_AUDIO_EXTENSIONS:
+        await file.close()
+        raise HTTPException(status_code=415, detail="人声支持 WAV、MP3、FLAC、OGG。")
+    identifier = uuid.uuid4().hex
+    directory = OUTPUT_ROOT / identifier
+    directory.mkdir(parents=True)
+    source = directory / f"source{suffix}"
+    try:
+        size = 0
+        with source.open("wb") as target:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise ValueError("人声文件不能超过 300 MB。")
+                target.write(chunk)
+        duration = float(sf.info(str(source)).duration)
+        if not 1 <= duration <= 600:
+            raise ValueError("人声时长需在 1 秒至 10 分钟之间。")
+        created = _now()
+        project = {"id": identifier, "session_dir": str(directory), "workflow_type": "voice", "title": Path(filename).stem,
+                   "voice_filename": filename, "duration": duration, "status": "ready", "created_at": created,
+                   "voice_source": {"path": str(source), "version": uuid.uuid4().hex}, "last_generation": None, "segments": []}
+        _save_project(project)
+        with _connect() as connection:
+            connection.execute("INSERT INTO projects(id,session_dir,status,duration,created_at) VALUES(?,?,?,?,?)",
+                               (identifier, str(directory), "ready", duration, created))
+        return _public_voice_project(project)
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        await file.close()
+
+
+@app.post("/api/voice-projects/{project_id}/mix")
+def mix_voice_project(project_id: str, request: MidiMixRequest) -> dict[str, Any]:
+    with _FINAL_MIX_LOCK:
+        project = _load_project(project_id)
+        if project.get("workflow_type") != "voice":
+            raise HTTPException(status_code=409, detail="此操作仅用于人声工作区。")
+        with _connect() as connection:
+            busy = connection.execute("SELECT id FROM jobs WHERE project_id=? AND status IN ('queued','running') LIMIT 1", (project_id,)).fetchone()
+        if busy:
+            raise HTTPException(status_code=409, detail="请等待当前任务结束后再混音。")
+        original = _conversion_source(project)
+        if not original:
+            raise HTTPException(status_code=409, detail="原始人声不存在。")
+        path = _converted_path(project) if request.use_converted else original[0]
+        backing = project.get("voice_accompaniment") or {}
+        backing_path = Path(backing["path"]).resolve() if backing.get("path") else None
+        if backing_path and (not backing_path.is_relative_to(Path(project["session_dir"]).resolve()) or not backing_path.is_file()):
+            raise HTTPException(status_code=409, detail="伴奏文件不存在。")
+        output = _project_dir(project_id) / "voice_mixes" / f"{uuid.uuid4().hex}.wav"
+        workflow.mix_midi_vocals(path, backing_path, output, request.accompaniment_volume_percent)
+        # Keep filesystem paths private in the public response.
+        project["last_generation"] = {"path": str(output), "created_at": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                                      "voice_converted": request.use_converted, "accompaniment_volume_percent": request.accompaniment_volume_percent,
+                                      "voice_conversion_id": (project.get("voice_conversion") or {}).get("id") if request.use_converted else None,
+                                      "changed_lines": 0, "steps": 0}
+        _save_project(project)
+        return _public_voice_project(project)
+
+
+@app.post("/api/voice-conversion/setup")
+def install_voice_conversion_setup() -> dict[str, Any]:
+    return svc_engine.start_setup()
+
+
+@app.post("/api/voice-conversion/assets/{name}")
+async def upload_voice_conversion_asset(name: str, file: UploadFile = File(...)) -> dict[str, Any]:
+    try:
+        await asyncio.to_thread(svc_engine.install_asset, name, file.file)
+        return svc_engine.setup_state()
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        await file.close()
+
+
+@app.get("/api/voice-models")
+def list_voice_models() -> list[dict[str, Any]]:
+    return voice_models.list_models()
+
+
+@app.post("/api/voice-models")
+async def import_voice_model(
+    name: str = Form(...), file: UploadFile = File(...), config: UploadFile | None = File(None),
 ) -> dict[str, Any]:
-    name = name.strip()
-    reference_text = reference_text.strip()
-    if not name or len(name) > 50:
-        raise HTTPException(status_code=422, detail="歌手名称请填写 1–50 个字符。")
-    if not reference_text or len(reference_text) > 500:
-        raise HTTPException(status_code=422, detail="参考歌词请填写 1–500 个字符。")
-
-    singer_id = uuid.uuid4().hex
-    suffix = Path(audio.filename or "reference.wav").suffix.lower()
-    profile_dir = SINGER_LIBRARY_ROOT / singer_id
-    audio_path = profile_dir / f"reference{suffix}"
-    duration = await _save_uploaded_singer_audio(audio, audio_path)
-    created_at = _now()
-    profile = {
-        "id": singer_id,
-        "name": name,
-        "reference_text": reference_text,
-        "audio_file": audio_path.name,
-        "duration": duration,
-        "created_at": created_at,
-        "updated_at": created_at,
-    }
-    (profile_dir / "singer.json").write_text(
-        json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    profile["audio_path"] = str(audio_path.resolve())
-    return _public_singer(profile)
+    try:
+        suffix = Path(file.filename or "").suffix.lower()
+        if suffix == ".zip":
+            if config is not None:
+                raise ValueError("ZIP 内应自带配置，请勿同时上传单独的 JSON。")
+            if file.size is not None and file.size > MAX_MODEL_UPLOAD_BYTES:
+                raise ValueError("歌手模型压缩包超过 12 GB。")
+        elif suffix == ".pth":
+            if config is None or Path(config.filename or "").suffix.lower() != ".json":
+                raise ValueError("请选择与 .pth 权重配套的 JSON 配置。")
+        else:
+            raise ValueError("请选择 .pth 权重和 JSON 配置，或包含两者的 ZIP。")
+        return await asyncio.to_thread(voice_models.install_model, name, file.file, config.file if config else None)
+    except (ValueError, OSError, zipfile.BadZipFile) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        await file.close()
+        if config is not None:
+            await config.close()
 
 
-@app.put("/api/singers/{singer_id}")
-async def update_singer_profile(
-    singer_id: str,
-    name: str = Form(...),
-    reference_text: str = Form(...),
-    audio: UploadFile | None = File(default=None),
-) -> dict[str, Any]:
-    profile = _load_singer(singer_id)
-    name = name.strip()
-    reference_text = reference_text.strip()
-    if not name or len(name) > 50:
-        raise HTTPException(status_code=422, detail="歌手名称请填写 1–50 个字符。")
-    if not reference_text or len(reference_text) > 500:
-        raise HTTPException(status_code=422, detail="参考歌词请填写 1–500 个字符。")
-
-    previous_audio = Path(profile["audio_path"])
-    if audio is not None and audio.filename:
-        suffix = Path(audio.filename).suffix.lower()
-        updated_name = f"reference_{uuid.uuid4().hex[:8]}{suffix}"
-        updated_path = previous_audio.parent / updated_name
-        profile["duration"] = await _save_uploaded_singer_audio(audio, updated_path)
-        profile["audio_file"] = updated_name
-        profile["audio_path"] = str(updated_path.resolve())
-
-    profile["name"] = name
-    profile["reference_text"] = reference_text
-    profile["updated_at"] = _now()
-    metadata_path = previous_audio.parent / "singer.json"
-    metadata_path.write_text(
-        json.dumps({key: value for key, value in profile.items() if key != "audio_path"}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    current_audio = Path(profile["audio_path"])
-    if current_audio != previous_audio:
-        previous_audio.unlink(missing_ok=True)
-    return _public_singer(profile)
+@app.delete("/api/voice-models/{model_id}")
+def delete_voice_model(model_id: str) -> dict[str, str]:
+    with _FINAL_MIX_LOCK:
+        return _delete_voice_model_locked(model_id)
 
 
-@app.delete("/api/singers/{singer_id}")
-def delete_singer_profile(singer_id: str) -> dict[str, str]:
-    directory = _singer_dir(singer_id)
-    shutil.rmtree(directory)
-    return {"id": singer_id, "status": "deleted"}
+def _delete_voice_model_locked(model_id: str) -> dict[str, str]:
+    try:
+        model = voice_models.load_model(model_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    with _connect() as connection:
+        rows = connection.execute("SELECT payload_json FROM jobs WHERE kind='voice_conversion' AND status IN ('queued','running')").fetchall()
+    if any(json.loads(row["payload_json"]).get("voice_model_id") == model["id"] for row in rows):
+        raise HTTPException(status_code=409, detail="这个歌手正在转换，请等待任务结束后再删除。")
+    voice_models.delete_model(model_id)
+    return {"id": model_id, "status": "deleted"}
+
+
+@app.post("/api/projects/{project_id}/voice-conversion")
+def request_voice_conversion(project_id: str, request: VoiceConversionRequest) -> dict[str, str]:
+    with _FINAL_MIX_LOCK:
+        project = _load_project(project_id)
+        source = _conversion_source(project)
+        if not source:
+            raise HTTPException(status_code=409, detail="请先生成当前工程的人声。")
+        if not svc_engine.runtime_ready() or not svc_engine.assets_ready():
+            raise HTTPException(status_code=409, detail="请先在设置中安装 So-VITS-SVC。")
+        try:
+            model = voice_models.load_model(request.voice_model_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if request.speaker not in model["speakers"]:
+            raise HTTPException(status_code=422, detail="配置中没有这个歌手编号。")
+        with _connect() as connection:
+            active = connection.execute(
+                "SELECT id FROM jobs WHERE project_id=? AND status IN ('queued','running') LIMIT 1", (project_id,)
+            ).fetchone()
+        if active:
+            raise HTTPException(status_code=409, detail="请等待当前工程任务结束后再转换。")
+        phrases = request.chunk_mode != "fixed" and bool(_conversion_ranges(project))
+        if request.chunk_mode == "phrases" and not phrases:
+            raise HTTPException(status_code=422, detail="没有生成分句记录，请重新拼接或选择固定秒数。")
+        job_id = _create_job(project_id, "voice_conversion", {
+            "voice_model_id": model["id"], "speaker": request.speaker, "semitones": request.semitones,
+            "source_version": source[1], "device": request.device, "chunk_seconds": request.chunk_seconds,
+            "chunk_mode": "phrases" if phrases else "fixed",
+        }, priority=10, label="等待人声转换")
+    return {"job_id": job_id, "status": "queued"}
+
+
+@app.post("/api/projects/{project_id}/voice-conversion/apply-midi")
+def apply_midi_conversion(project_id: str) -> dict[str, Any]:
+    project = _load_project(project_id)
+    return _mix_midi_project(project_id, int((project.get("midi_mix") or {}).get("volume", 100)), True)
+
+
+@app.post("/api/midi-projects/{project_id}/mix")
+def mix_midi_project(project_id: str, request: MidiMixRequest) -> dict[str, Any]:
+    return _mix_midi_project(project_id, request.accompaniment_volume_percent, request.use_converted)
+
+
+def _mix_midi_project(project_id: str, volume: int, use_converted: bool) -> dict[str, Any]:
+    with _FINAL_MIX_LOCK:
+        project = _load_project(project_id)
+        if project.get("workflow_type") != "midi":
+            raise HTTPException(status_code=409, detail="此操作仅用于 MIDI 工程。")
+        with _connect() as connection:
+            busy = connection.execute("SELECT id FROM jobs WHERE project_id=? AND status IN ('queued','running') LIMIT 1", (project_id,)).fetchone()
+        if busy:
+            raise HTTPException(status_code=409, detail="请等待当前任务结束后再混音。")
+        original = _conversion_source(project)
+        if not original:
+            raise HTTPException(status_code=409, detail="请先生成 MIDI 人声。")
+        path = _converted_path(project) if use_converted else original[0]
+        source = project.get("midi_vocal_source") or {}
+        if not source:
+            project["midi_vocal_source"] = {"path": str(original[0]), "version": original[1]}
+        backing = project.get("midi_accompaniment") or {}
+        backing_path = Path(backing["path"]).resolve() if backing.get("path") else None
+        if backing_path and (not backing_path.is_relative_to(Path(project["session_dir"]).resolve()) or not backing_path.is_file()):
+            raise HTTPException(status_code=409, detail="伴奏文件不存在，请重新上传。")
+        output = _project_dir(project_id) / "midi_mixes" / f"{uuid.uuid4().hex}.wav"
+        workflow.mix_midi_vocals(path, backing_path, output, volume)
+        previous = project.get("last_generation") or {}
+        project["last_generation"] = {**previous, "path": str(output), "created_at": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                                      "voice_converted": use_converted, "accompaniment_volume_percent": volume,
+                                      "voice_conversion_id": (project.get("voice_conversion") or {}).get("id") if use_converted else None}
+        project["midi_mix"] = {"volume": volume, "use_converted": use_converted}
+        _save_project(project)
+        return _public_midi_project(project)
+
+
+async def _upload_accompaniment(project_id: str, file: UploadFile, kind: str) -> dict[str, Any]:
+    project = _load_project(project_id)
+    if project.get("workflow_type") != kind:
+        await file.close()
+        raise HTTPException(status_code=409, detail="工作区类型不匹配。")
+    name = Path(file.filename or "").name
+    suffix = Path(name).suffix.lower()
+    if suffix not in SUPPORTED_AUDIO_EXTENSIONS:
+        await file.close()
+        raise HTTPException(status_code=415, detail="伴奏支持 WAV、MP3、FLAC、OGG。")
+    destination = _project_dir(project_id) / f"{kind}_backing" / f"{uuid.uuid4().hex}{suffix}"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        size = 0
+        with destination.open("wb") as target:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise ValueError("伴奏文件不能超过 300 MB。")
+                target.write(chunk)
+        info = sf.info(str(destination))
+        if not 0 < info.duration <= 600:
+            raise ValueError("伴奏时长须在 10 分钟以内。")
+        with _FINAL_MIX_LOCK:
+            project = _load_project(project_id)
+            project[f"{kind}_accompaniment"] = {"path": str(destination), "name": name}
+            _save_project(project)
+        return _public_midi_project(project) if kind == "midi" else _public_voice_project(project)
+    except (ValueError, OSError, RuntimeError) as exc:
+        destination.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        await file.close()
+
+
+@app.post("/api/midi-projects/{project_id}/accompaniment")
+async def upload_midi_accompaniment(project_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
+    return await _upload_accompaniment(project_id, file, "midi")
+
+
+@app.post("/api/voice-projects/{project_id}/accompaniment")
+async def upload_voice_accompaniment(project_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
+    return await _upload_accompaniment(project_id, file, "voice")
+
+
+@app.delete("/api/voice-projects/{project_id}/accompaniment")
+def remove_voice_accompaniment(project_id: str) -> dict[str, Any]:
+    with _FINAL_MIX_LOCK:
+        project = _load_project(project_id)
+        if project.get("workflow_type") != "voice":
+            raise HTTPException(status_code=409, detail="工作区类型不匹配。")
+        project["voice_accompaniment"] = None
+        _save_project(project)
+        return _public_voice_project(project)
+
+
+@app.delete("/api/midi-projects/{project_id}/accompaniment")
+def remove_midi_accompaniment(project_id: str) -> dict[str, Any]:
+    with _FINAL_MIX_LOCK:
+        project = _load_project(project_id)
+        if project.get("workflow_type") != "midi":
+            raise HTTPException(status_code=409, detail="此操作仅用于 MIDI 工程。")
+        project["midi_accompaniment"] = None
+        _save_project(project)
+        return _public_midi_project(project)
 
 
 def _public_midi_project(project: dict[str, Any]) -> dict[str, Any]:
@@ -1435,19 +1709,27 @@ def _public_midi_project(project: dict[str, Any]) -> dict[str, Any]:
         "status": project.get("status", "ready"),
         "workflow_type": "midi",
         "title": project.get("title") or Path(project.get("midi_filename", "旋律 MIDI")).stem,
+        "render_settings": take_cache.render_settings(project),
+        "phrase_count": len(_conversion_ranges(project)) if project.get("last_generation") else 0,
         "duration": project["duration"],
         "midi_filename": project.get("midi_filename", "melody.mid"),
         "tracks": project.get("tracks", []),
         "selected_track_index": project.get("selected_track_index", 0),
         "segments": segments,
-        "singer_profile": project.get("singer_profile"),
+        "legacy_voice": bool(project.get("legacy_voice")),
         "created_at": project.get("created_at"),
         "lrc_draft": project.get("lrc_draft"),
+        "voice_conversion": _public_conversion(project),
+        "midi_accompaniment": {"name": project["midi_accompaniment"]["name"]} if project.get("midi_accompaniment") else None,
+        "mixed": bool(project.get("midi_mix") and last_generation),
+        "midi_mix": project.get("midi_mix") or {"volume": 100, "use_converted": False},
         "last_generation": (
             {
                 "steps": last_generation.get("steps"),
                 "pitch_shift": last_generation.get("pitch_shift", 0),
                 "accompaniment_volume_percent": last_generation.get("accompaniment_volume_percent", 100),
+                "voice_converted": last_generation.get("voice_converted", False),
+                "voice_conversion_id": last_generation.get("voice_conversion_id"),
                 "changed_lines": last_generation.get("changed_lines"),
                 "created_at": last_generation.get("created_at"),
             }
@@ -1461,14 +1743,12 @@ def _public_midi_project(project: dict[str, Any]) -> dict[str, Any]:
 @app.post("/api/midi-projects")
 async def create_midi_project(
     midi_file: UploadFile = File(...),
-    singer_id: str = Form(default=""),
 ) -> dict[str, Any]:
     filename = Path(midi_file.filename or "melody.mid").name
     suffix = Path(filename).suffix.lower()
     if suffix not in SUPPORTED_MIDI_EXTENSIONS:
         await midi_file.close()
         raise HTTPException(status_code=415, detail="请上传 Standard MIDI 文件（.mid 或 .midi）。")
-    selected_singer = _load_singer(singer_id.strip()) if singer_id.strip() else None
 
     project_id = uuid.uuid4().hex
     session_dir = OUTPUT_ROOT / project_id
@@ -1494,25 +1774,11 @@ async def create_midi_project(
         shutil.rmtree(session_dir, ignore_errors=True)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    if selected_singer:
-        reference_path = Path(selected_singer["audio_path"])
-        prompt_path = session_dir / f"voice_profile_{selected_singer['id']}{reference_path.suffix.lower()}"
-        shutil.copy2(reference_path, prompt_path)
-        prompt_text = selected_singer["reference_text"]
-        singer_profile = {
-            "id": selected_singer["id"],
-            "name": selected_singer["name"],
-            "updated_at": selected_singer["updated_at"],
-        }
-    else:
-        default_reference = ROOT / "resources" / "audios" / "male.wav"
-        if not default_reference.is_file():
-            shutil.rmtree(session_dir, ignore_errors=True)
-            raise HTTPException(status_code=500, detail="模型默认参考音频不存在。")
-        prompt_path = session_dir / "voice_prompt_default.wav"
-        shutil.copy2(default_reference, prompt_path)
-        prompt_text = "在爱的回归线，又期待相见。"
-        singer_profile = None
+    try:
+        prompt_path, prompt_text = workflow.midi_reference(session_dir)
+    except workflow.WorkflowError as exc:
+        shutil.rmtree(session_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     created_at = _now()
     project = {
@@ -1528,7 +1794,6 @@ async def create_midi_project(
         "prompt_text": prompt_text,
         "source_prompt_path": str(prompt_path),
         "source_prompt_text": prompt_text,
-        "singer_profile": singer_profile,
         "sample_rate": workflow.MIDI_SAMPLE_RATE,
         "duration": midi_info["duration"],
         "status": "ready",
@@ -1559,6 +1824,11 @@ def get_midi_project(project_id: str) -> dict[str, Any]:
 def save_midi_workspace_draft(
     project_id: str, request: MidiWorkspaceDraftUpdate
 ) -> dict[str, str]:
+    with _FINAL_MIX_LOCK:
+        return _save_midi_workspace_draft_locked(project_id, request)
+
+
+def _save_midi_workspace_draft_locked(project_id: str, request: MidiWorkspaceDraftUpdate) -> dict[str, str]:
     project = _load_project(project_id)
     if project.get("workflow_type") != "midi":
         raise HTTPException(status_code=404, detail="找不到这个 MIDI 工程。")
@@ -1570,21 +1840,41 @@ def save_midi_workspace_draft(
     if any(len(text) > 500 for text in request.edited):
         raise HTTPException(status_code=422, detail="单段歌词最多 500 个字符。")
 
+    next_lrc = {
+        "source": request.lrc_source,
+        "lines": [line.model_dump(exclude={"allocationUnits"} if line.allocationUnits is None else set())
+                  for line in request.lrc_lines],
+        "enabled": request.use_lrc_lyrics,
+    }
+    changed = (
+        (any(section.get("edited", "") != request.edited[index] for index, section in enumerate(segments))
+         or (project.get("lrc_draft") or {}).get("enabled", False))
+        if not request.use_lrc_lyrics else
+        (project.get("lrc_draft") or {}).get("lines") != next_lrc["lines"]
+        or not (project.get("lrc_draft") or {}).get("enabled", False)
+    )
     project["segments"] = [
         {**section, "edited": request.edited[index]}
         for index, section in enumerate(segments)
     ]
-    project["lrc_draft"] = {
-        "source": request.lrc_source,
-        "lines": [line.model_dump() for line in request.lrc_lines],
-        "enabled": request.use_lrc_lyrics,
-    }
+    project["lrc_draft"] = next_lrc
+    if changed:
+        take_cache.remember(project)
+        project["last_generation"] = None
+        project["midi_vocal_source"] = None
+        project["voice_conversion"] = None
+        project["midi_mix"] = None
     _save_project(project)
     return {"status": "saved"}
 
 
 @app.put("/api/midi-projects/{project_id}/track")
 def select_midi_track(project_id: str, request: MidiTrackSelection) -> dict[str, Any]:
+    with _FINAL_MIX_LOCK:
+        return _select_midi_track_locked(project_id, request)
+
+
+def _select_midi_track_locked(project_id: str, request: MidiTrackSelection) -> dict[str, Any]:
     project = _load_project(project_id)
     if project.get("workflow_type") != "midi":
         raise HTTPException(status_code=404, detail="找不到这个 MIDI 工程。")
@@ -1595,12 +1885,13 @@ def select_midi_track(project_id: str, request: MidiTrackSelection) -> dict[str,
         raise HTTPException(status_code=422, detail="请选择包含旋律音符的非鼓组音轨。")
     with _connect() as connection:
         active = connection.execute(
-            "SELECT id FROM jobs WHERE project_id=? AND kind IN ('midi_preview','midi_generate_song') AND status IN ('queued','running') LIMIT 1",
+            "SELECT id FROM jobs WHERE project_id=? AND kind IN ('midi_preview','midi_generate_song','voice_conversion') AND status IN ('queued','running') LIMIT 1",
             (project_id,),
         ).fetchone()
     if active:
         raise HTTPException(status_code=409, detail="生成过程中不能更改 MIDI 音轨。")
     if request.track_index != project.get("selected_track_index"):
+        take_cache.remember(project)
         try:
             segments = workflow.midi_sections_for_track(Path(project["midi_path"]), request.track_index)
         except workflow.WorkflowError as exc:
@@ -1608,6 +1899,9 @@ def select_midi_track(project_id: str, request: MidiTrackSelection) -> dict[str,
         project["selected_track_index"] = request.track_index
         project["segments"] = segments
         project["last_generation"] = None
+        project["midi_vocal_source"] = None
+        project["voice_conversion"] = None
+        project["midi_mix"] = None
         _save_project(project)
     return _public_midi_project(project)
 
@@ -1689,7 +1983,7 @@ def request_midi_line_preview(project_id: str, request: MidiLinePreviewRequest) 
         raise HTTPException(status_code=422, detail="这句的 MIDI 音符区间为空，请检查歌词字数或合并相邻短句。")
     with _connect() as connection:
         active = connection.execute(
-            "SELECT id FROM jobs WHERE project_id=? AND kind IN ('midi_preview','midi_generate_song') AND status IN ('queued','running') LIMIT 1",
+            "SELECT id FROM jobs WHERE project_id=? AND kind IN ('midi_preview','midi_generate_song','voice_conversion') AND status IN ('queued','running') LIMIT 1",
             (project_id,),
         ).fetchone()
     if active:
@@ -1730,6 +2024,11 @@ def midi_line_preview_asset(project_id: str, preview_id: str) -> FileResponse:
 
 @app.post("/api/midi-projects/{project_id}/generate")
 def generate_midi_project(project_id: str, request: MidiGenerateRequest) -> dict[str, Any]:
+    with _FINAL_MIX_LOCK:
+        return _generate_midi_project_locked(project_id, request)
+
+
+def _generate_midi_project_locked(project_id: str, request: MidiGenerateRequest) -> dict[str, Any]:
     project = _load_project(project_id)
     if project.get("workflow_type") != "midi":
         raise HTTPException(status_code=404, detail="找不到这个 MIDI 工程。")
@@ -1757,14 +2056,17 @@ def generate_midi_project(project_id: str, request: MidiGenerateRequest) -> dict
 
     with _connect() as connection:
         active = connection.execute(
-            "SELECT id FROM jobs WHERE project_id=? AND kind IN ('midi_preview','midi_generate_song') AND status IN ('queued','running') LIMIT 1",
+            "SELECT id FROM jobs WHERE project_id=? AND kind IN ('midi_preview','midi_generate_song','voice_conversion') AND status IN ('queued','running') LIMIT 1",
             (project_id,),
         ).fetchone()
     if active:
         raise HTTPException(status_code=409, detail="此 MIDI 工程已有生成任务在队列中或正在运行。")
 
     run_id = uuid.uuid4().hex
+    project["render_settings"] = {"steps": request.steps, "pitch_shift": request.pitch_shift}
     project["last_generation"] = None
+    project["midi_vocal_source"] = None
+    project["voice_conversion"] = None
     if lyrics is not None:
         project["segments"] = [
             {**segment, "edited": lyrics[index]}
@@ -1783,6 +2085,7 @@ def generate_midi_project(project_id: str, request: MidiGenerateRequest) -> dict
             "run_id": run_id,
             "lyrics": lyrics,
             "lines": line_payload,
+            "force_regenerate": request.force_regenerate,
             "steps": request.steps,
             "pitch_shift": request.pitch_shift,
         },
@@ -1802,7 +2105,6 @@ async def create_project(
     lrc_file: UploadFile | None = File(default=None),
     pasted_lrc: str = Form(default=""),
     auto_transcribe: bool = Form(default=False),
-    singer_id: str = Form(default=""),
 ) -> dict[str, Any]:
     suffix = Path(audio.filename or "song.wav").suffix.lower()
     if suffix not in SUPPORTED_AUDIO_EXTENSIONS:
@@ -1820,7 +2122,6 @@ async def create_project(
         if not auto_transcribe:
             raise HTTPException(status_code=422, detail="请上传 LRC、粘贴带时间戳的歌词，或启用本地自动识别。")
 
-    selected_singer = _load_singer(singer_id.strip()) if singer_id.strip() else None
 
     project_id = uuid.uuid4().hex
     session_dir = OUTPUT_ROOT / project_id
@@ -1857,19 +2158,6 @@ async def create_project(
         original_path.unlink(missing_ok=True)
         raise HTTPException(status_code=422, detail="LRC 中没有有效的时间戳歌词。")
 
-    singer_payload: dict[str, Any] | None = None
-    if selected_singer:
-        profile_audio = Path(selected_singer["audio_path"])
-        copied_audio = session_dir / f"voice_profile_{selected_singer['id']}{profile_audio.suffix.lower()}"
-        shutil.copy2(profile_audio, copied_audio)
-        singer_payload = {
-            "id": selected_singer["id"],
-            "name": selected_singer["name"],
-            "reference_text": selected_singer["reference_text"],
-            "audio_path": str(copied_audio),
-            "updated_at": selected_singer["updated_at"],
-        }
-
     created_at = _now()
     title = Path(Path(audio.filename or "song.wav").name).stem or "逐句改唱"
     project = {
@@ -1882,15 +2170,6 @@ async def create_project(
         "status": "preparing",
         "segments": segments,
         "created_at": created_at,
-        "singer_profile": (
-            {
-                "id": singer_payload["id"],
-                "name": singer_payload["name"],
-                "updated_at": singer_payload["updated_at"],
-            }
-            if singer_payload
-            else None
-        ),
         "last_generation": None,
         "latest_previews": {},
     }
@@ -1911,7 +2190,6 @@ async def create_project(
             "created_at": created_at,
             "title": title,
             "auto_transcribe": bool(auto_transcribe and not lrc_text.strip()),
-            "singer_profile": singer_payload,
         },
         priority=5,
         label="等待本地识别与人声分离" if auto_transcribe and not lrc_text.strip() else "等待人声分离任务",
@@ -1932,13 +2210,19 @@ def get_project(project_id: str) -> dict[str, Any]:
         "duration": project["duration"],
         "segments": project["segments"],
         "lyrics_source": project.get("lyrics_source", "lrc"),
-        "singer_profile": project.get("singer_profile"),
+        "render_settings": take_cache.render_settings(project),
+        "phrase_count": len(_conversion_ranges(project)),
+        "legacy_voice": bool(project.get("legacy_voice")),
+        "voice_conversion": _public_conversion(project),
         "created_at": project.get("created_at"),
         "last_generation": (
             {
                 "steps": last_generation.get("steps"),
                 "pitch_shift": last_generation.get("pitch_shift", 0),
                 "accompaniment_volume_percent": last_generation.get("accompaniment_volume_percent", 100),
+                "use_full_song_accompaniment": last_generation.get("use_full_song_accompaniment", False),
+                "voice_converted": last_generation.get("voice_converted", False),
+                "voice_conversion_id": last_generation.get("voice_conversion_id"),
                 "changed_lines": last_generation.get("changed_lines"),
                 "created_at": last_generation.get("created_at"),
             }
@@ -1949,6 +2233,7 @@ def get_project(project_id: str) -> dict[str, Any]:
             {
                 key: project["vocal_draft"].get(key)
                 for key in (
+                    "generated_only",
                     "run_id",
                     "steps",
                     "pitch_shift",
@@ -1971,11 +2256,17 @@ def get_project(project_id: str) -> dict[str, Any]:
     }
 
 
+@app.get("/api/projects/{project_id}/render-plan")
+def render_plan(project_id: str, steps: int = 32, pitch_shift: int = 0) -> dict[str, Any]:
+    project = _load_project(project_id)
+    return {"reusable": take_cache.reusable_indices(project, steps, pitch_shift, workflow.DEMUCS_SAMPLE_RATE)}
+
+
 @app.put("/api/projects/{project_id}/draft")
 def save_project_lyrics_draft(
     project_id: str, request: LyricsDraftUpdate
 ) -> dict[str, Any]:
-    with _LYRICS_DRAFT_SAVE_LOCK:
+    with _FINAL_MIX_LOCK, _LYRICS_DRAFT_SAVE_LOCK:
         return _save_project_lyrics_draft_locked(project_id, request)
 
 
@@ -2021,6 +2312,8 @@ def _save_project_lyrics_draft_locked(
         )
         for index, segment in enumerate(segments)
     )
+    if draft_changed:
+        take_cache.remember(project)
     project["segments"] = [
         {
             **segment,
@@ -2035,12 +2328,19 @@ def _save_project_lyrics_draft_locked(
         for index, segment in enumerate(segments)
     ]
     final_invalidated = bool(
-        draft_changed and (project.get("last_generation") or project.get("vocal_draft"))
+        draft_changed and (project.get("last_generation") or project.get("vocal_draft") or project.get("voice_conversion"))
     )
     if draft_changed:
-        project["latest_previews"] = {}
+        for index, row in enumerate(project["segments"]):
+            previews = project.get("latest_previews", {})
+            preview = previews.get(str(index))
+            if preview and preview.get("signature") != take_cache.key(
+                project, row, row["edited"], preview.get("steps"), preview.get("pitch_shift", 0)
+            ):
+                del previews[str(index)]
         project["last_generation"] = None
         project["vocal_draft"] = None
+        project["voice_conversion"] = None
     project["draft_revision"] = max(current_revision + 1, request.revision or 0)
     _save_project(project)
     return {
@@ -2054,6 +2354,11 @@ def _save_project_lyrics_draft_locked(
 def update_project_lyric_lines(
     project_id: str, request: LyricsLinesUpdate
 ) -> dict[str, Any]:
+    with _FINAL_MIX_LOCK:
+        return _update_project_lyric_lines_locked(project_id, request)
+
+
+def _update_project_lyric_lines_locked(project_id: str, request: LyricsLinesUpdate) -> dict[str, Any]:
     project = _load_project(project_id)
     if project.get("workflow_type") == "midi":
         raise HTTPException(status_code=404, detail="MIDI 填词工作区不能修改歌词时间片段。")
@@ -2098,11 +2403,13 @@ def update_project_lyric_lines(
         )
         previous_end = end
 
+    take_cache.remember(project)
     project["segments"] = segments
     project["latest_previews"] = {}
-    final_invalidated = bool(project.get("last_generation") or project.get("vocal_draft"))
+    final_invalidated = bool(project.get("last_generation") or project.get("vocal_draft") or project.get("voice_conversion"))
     project["last_generation"] = None
     project["vocal_draft"] = None
+    project["voice_conversion"] = None
     _save_project(project)
     return {
         "segments": segments,
@@ -2110,62 +2417,13 @@ def update_project_lyric_lines(
     }
 
 
-@app.put("/api/projects/{project_id}/singer")
-def set_project_singer(project_id: str, request: SingerSelection) -> dict[str, Any]:
-    project = _load_project(project_id)
-    if project.get("status") != "ready":
-        raise HTTPException(status_code=409, detail="工作区准备完成后才能更换歌手。")
-
-    with _connect() as connection:
-        busy = connection.execute(
-            "SELECT kind FROM jobs WHERE project_id=? AND kind IN ('preview','generate_song','generate_line','finalize','postprocess_vocals','midi_preview','midi_generate_song') AND status IN ('queued','running') LIMIT 1",
-            (project_id,),
-        ).fetchone()
-    if busy:
-        raise HTTPException(status_code=409, detail="请等当前试听或整曲任务完成后再更换歌手。")
-
-    profile = _load_singer(request.singer_id.strip()) if request.singer_id and request.singer_id.strip() else None
-    selected = project.get("singer_profile") or {}
-    if profile and selected.get("id") == profile["id"] and selected.get("updated_at") == profile["updated_at"]:
-        return {"singer_profile": selected, "invalidated_previews": False, "final_invalidated": False}
-    if not profile and not selected:
-        return {"singer_profile": None, "invalidated_previews": False, "final_invalidated": False}
-
-    project_dir = _project_dir(project_id)
-    if "source_prompt_path" not in project:
-        project["source_prompt_path"] = project["prompt_path"]
-        project["source_prompt_text"] = project["prompt_text"]
-
-    if profile:
-        profile_audio = Path(profile["audio_path"])
-        target_path = project_dir / f"voice_profile_{profile['id']}{profile_audio.suffix.lower()}"
-        shutil.copy2(profile_audio, target_path)
-        project["prompt_path"] = str(target_path)
-        project["prompt_text"] = profile["reference_text"]
-        project["singer_profile"] = {
-            "id": profile["id"],
-            "name": profile["name"],
-            "updated_at": profile["updated_at"],
-        }
-    else:
-        project["prompt_path"] = project["source_prompt_path"]
-        project["prompt_text"] = project["source_prompt_text"]
-        project["singer_profile"] = None
-
-    project["latest_previews"] = {}
-    final_invalidated = bool(project.get("last_generation") or project.get("vocal_draft"))
-    project["last_generation"] = None
-    project["vocal_draft"] = None
-    _save_project(project)
-    return {
-        "singer_profile": project["singer_profile"],
-        "invalidated_previews": True,
-        "final_invalidated": final_invalidated,
-    }
-
-
 @app.put("/api/projects/{project_id}/timings")
 def update_project_timings(project_id: str, request: TimingUpdate) -> dict[str, Any]:
+    with _FINAL_MIX_LOCK:
+        return _update_project_timings_locked(project_id, request)
+
+
+def _update_project_timings_locked(project_id: str, request: TimingUpdate) -> dict[str, Any]:
     project = _load_project(project_id)
     if project.get("status") != "ready":
         raise HTTPException(status_code=409, detail="音轨准备完成后才能调整时间戳。")
@@ -2203,31 +2461,37 @@ def update_project_timings(project_id: str, request: TimingUpdate) -> dict[str, 
 
     with _connect() as connection:
         busy = connection.execute(
-            "SELECT kind FROM jobs WHERE project_id=? AND kind IN ('preview','generate_song','generate_line','finalize','postprocess_vocals') AND status IN ('queued','running') LIMIT 1",
+            "SELECT kind FROM jobs WHERE project_id=? AND kind IN ('preview','generate_song','generate_line','finalize','postprocess_vocals','voice_conversion') AND status IN ('queued','running') LIMIT 1",
             (project_id,),
         ).fetchone()
     if busy:
         raise HTTPException(status_code=409, detail="请等当前试听或整曲任务完成后再调整时间戳。")
 
-    invalidated_preview_indices: set[int] = set()
-    for index in changed_indices:
-        invalidated_preview_indices.add(index)
+    take_cache.remember(project)
+    invalidated_preview_indices = set(changed_indices)
+    invalidated_preview_indices.update(
+        index for index, segment in enumerate(segments)
+        if segment.get("voice_reference_index") in changed_indices
+    )
 
     previews = project.setdefault("latest_previews", {})
     for index in invalidated_preview_indices:
         previews.pop(str(index), None)
-    final_invalidated = bool(project.get("last_generation") or project.get("vocal_draft"))
+    final_invalidated = bool(project.get("last_generation") or project.get("vocal_draft") or project.get("voice_conversion"))
     if final_invalidated:
         project["last_generation"] = None
         project["vocal_draft"] = None
+        project["voice_conversion"] = None
 
-    for index, segment in enumerate(segments):
+    for index in changed_indices:
+        segment = segments[index]
         segment["start"] = starts[index]
         segment["end"] = ends[index]
     _save_project(project)
     return {
-        "starts": starts,
-        "ends": ends,
+        "starts": [row["start"] for row in segments],
+        "ends": [row["end"] for row in segments],
+        "changed_indices": changed_indices,
         "invalidated_preview_indices": sorted(invalidated_preview_indices),
         "final_invalidated": final_invalidated,
     }
@@ -2236,8 +2500,13 @@ def update_project_timings(project_id: str, request: TimingUpdate) -> dict[str, 
 @app.get("/api/projects/{project_id}/assets/{asset}")
 def project_asset(project_id: str, asset: str) -> FileResponse:
     project = _load_project(project_id)
-    if project.get("workflow_type") == "midi":
+    if project.get("workflow_type") == "voice":
+        source = _conversion_source(project)
+        choices = {"voice-source": source[0]} if source else {}
+    elif project.get("workflow_type") == "midi":
         choices = {"midi": Path(project["midi_path"])}
+        if asset == "midi-vocals" and (source := _conversion_source(project)):
+            choices["midi-vocals"] = source[0]
     else:
         choices = {
             "original": Path(project["original_path"]),
@@ -2252,6 +2521,8 @@ def project_asset(project_id: str, asset: str) -> FileResponse:
                 choices["edited-vocals"] = vocal_path
     if asset == "final" and project.get("last_generation"):
         choices["final"] = Path(project["last_generation"]["path"])
+    if asset == "converted-vocals" and _public_conversion(project):
+        choices[asset] = _converted_path(project)
     path = choices.get(asset)
     if not path or not path.is_file():
         raise HTTPException(status_code=404, detail="音频文件尚未生成。")
@@ -2383,18 +2654,19 @@ def _request_song_generation_locked(
         raise HTTPException(status_code=422, detail="歌词行索引重复。")
     if any(index >= len(project["segments"]) for index in indexes):
         raise HTTPException(status_code=422, detail="歌词行索引超出范围。")
-    changed = [
-        {"index": line.index, "lyrics": line.text.strip()}
-        for line in request.lines
-        if line.text.strip() != project["segments"][line.index]["original"].strip()
-    ]
-    if not changed:
-        raise HTTPException(status_code=422, detail="还没有修改任何歌词。")
-    if any(not item["lyrics"] for item in changed):
-        raise HTTPException(status_code=422, detail="修改后的歌词不能为空。")
+    takes = []
+    for line in request.lines:
+        lyrics = line.text.strip()
+        if not lyrics:
+            if project["segments"][line.index]["original"].strip():
+                raise HTTPException(status_code=422, detail=f"第 {line.index + 1} 句重唱歌词不能为空。")
+            continue
+        takes.append({"index": line.index, "lyrics": lyrics})
+    if not takes:
+        raise HTTPException(status_code=422, detail="请先填写要重唱的歌词。")
     with _connect() as connection:
         active = connection.execute(
-            "SELECT id FROM jobs WHERE project_id=? AND kind IN ('generate_song','postprocess_vocals') AND status IN ('queued','running') LIMIT 1",
+            "SELECT id FROM jobs WHERE project_id=? AND kind IN ('generate_song','postprocess_vocals','voice_conversion') AND status IN ('queued','running') LIMIT 1",
             (project_id,),
         ).fetchone()
     if active:
@@ -2403,51 +2675,73 @@ def _request_song_generation_locked(
     run_id = uuid.uuid4().hex
     run_dir = Path(project["session_dir"]) / "generations" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
+    take_cache.remember(project)
+    pending = []
+    for item in takes:
+        index = item["index"]
+        row = project["segments"][index]
+        signature = take_cache.key(project, row, item["lyrics"], request.steps, request.pitch_shift)
+        item.update(signature=signature, start=row["start"], end=row["end"])
+        if request.force_regenerate or not take_cache.reuse(
+            project, signature, run_dir / f"line_{index + 1:04d}.npy",
+            take_cache.rewrite_frames(row, workflow.DEMUCS_SAMPLE_RATE),
+        ):
+            pending.append(item)
+    reused = len(takes) - len(pending)
     manifest = {
         "run_id": run_id,
+        "reused_lines": reused,
         "steps": request.steps,
         "pitch_shift": request.pitch_shift,
         "accompaniment_volume_percent": request.accompaniment_volume_percent,
         "normalize_vocals": request.normalize_vocals,
         "target_lufs": request.target_lufs,
         "denoise_strength": request.denoise_strength,
-        "changed": changed,
+        # Existing manifests and clients use "changed" for the list of takes.
+        "changed": takes,
     }
     (run_dir / "request.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     for line in request.lines:
         project["segments"][line.index]["edited"] = line.text
+    project["render_settings"].update(
+        steps=request.steps, pitch_shift=request.pitch_shift, normalize_vocals=request.normalize_vocals,
+        target_lufs=request.target_lufs, denoise_strength=request.denoise_strength,
+        accompaniment_volume_percent=request.accompaniment_volume_percent,
+    )
     project["vocal_draft"] = None
     project["last_generation"] = None
+    project["voice_conversion"] = None
     _save_project(project)
 
-    parent_id = uuid.uuid4().hex
-    _create_job(
-        project_id,
-        "generate_song",
-        manifest,
-        queueable=False,
-        priority=10,
-        label=f"等待 GPU 队列 · 0/{len(changed)} 句",
-        job_id=parent_id,
-    )
-    for position, item in enumerate(changed, start=1):
-        _create_job(
-            project_id,
-            "generate_line",
-            {
-                "run_id": run_id,
-                "index": item["index"],
-                "lyrics": item["lyrics"],
-                "steps": request.steps,
-                "pitch_shift": request.pitch_shift,
-                "position": position,
-                "total": len(changed),
-            },
-            parent_id=parent_id,
-            priority=10,
-            label=f"等待第 {item['index'] + 1} 句",
+    # Publish the whole batch together. Completion checks count the child
+    # jobs, so the worker must never see only the first part of the song.
+    with _connect() as connection:
+        parent_id = _insert_job(
+            connection, project_id, "generate_song", manifest, queueable=False,
+            label=f"待重唱 {len(pending)} 句 · 复用 {reused} 句" if pending else f"等待拼接 {reused} 句",
         )
-    return {"job_id": parent_id, "status": "queued", "changed_lines": len(changed)}
+        if not pending:
+            _insert_job(connection, project_id, "finalize", {"run_id": run_id},
+                        parent_id=parent_id, priority=12, label="正在拼接已有唱句")
+        for position, item in enumerate(pending, start=1):
+            _insert_job(
+                connection, project_id, "generate_line",
+                {
+                    "run_id": run_id,
+                    "index": item["index"],
+                    "signature": item["signature"],
+                    "lyrics": item["lyrics"],
+                    "steps": request.steps,
+                    "pitch_shift": request.pitch_shift,
+                    "position": position,
+                    "total": len(pending),
+                },
+                parent_id=parent_id,
+                label=f"等待第 {item['index'] + 1} 句",
+            )
+    _SCHEDULER.wake()
+    return {"job_id": parent_id, "status": "queued", "changed_lines": len(pending),
+            "reused_lines": reused, "total_lines": len(takes)}
 
 
 @app.post("/api/projects/{project_id}/vocal-draft/postprocess")
@@ -2464,6 +2758,8 @@ def _request_vocal_postprocess_locked(
     project = _load_project(project_id)
     if project.get("status") != "ready":
         raise HTTPException(status_code=409, detail="工作区准备完成后才能处理改词人声。")
+    if project.get("legacy_voice"):
+        raise HTTPException(status_code=409, detail="旧版人声使用了外部歌手，请先重新生成原唱人声。")
     draft = project.get("vocal_draft") or {}
     if not draft:
         raise HTTPException(status_code=409, detail="请先生成改词人声版。")
@@ -2474,14 +2770,13 @@ def _request_vocal_postprocess_locked(
         raise HTTPException(status_code=409, detail="原始改词人声文件不存在，无法重新处理。")
     with _connect() as connection:
         active = connection.execute(
-            "SELECT id FROM jobs WHERE project_id=? AND kind IN ('generate_song','generate_line','finalize','postprocess_vocals') AND status IN ('queued','running') LIMIT 1",
+            "SELECT id FROM jobs WHERE project_id=? AND kind IN ('generate_song','generate_line','finalize','postprocess_vocals','voice_conversion') AND status IN ('queued','running') LIMIT 1",
             (project_id,),
         ).fetchone()
     if active:
         raise HTTPException(status_code=409, detail="请等待当前人声任务完成后再调整后处理。")
 
-    project["last_generation"] = None
-    _save_project(project)
+    # Keep the current mix available until the replacement stem succeeds.
     job_id = _create_job(
         project_id,
         "postprocess_vocals",
@@ -2497,27 +2792,39 @@ def _request_vocal_postprocess_locked(
     return {"job_id": job_id, "status": "queued"}
 
 
-def _mix_vocal_draft(project_id: str, accompaniment_volume_percent: int) -> dict[str, Any]:
+def _mix_vocal_draft(project_id: str, accompaniment_volume_percent: int, use_converted: bool = False,
+                     previous_conversion: dict[str, Any] | None = None,
+                     use_full_song_accompaniment: bool = False) -> dict[str, Any]:
     with _FINAL_MIX_LOCK:
-        return _mix_vocal_draft_locked(project_id, accompaniment_volume_percent)
+        return _mix_vocal_draft_locked(project_id, accompaniment_volume_percent, use_converted, previous_conversion,
+                                       use_full_song_accompaniment)
 
 
-def _mix_vocal_draft_locked(project_id: str, accompaniment_volume_percent: int) -> dict[str, Any]:
+def _mix_vocal_draft_locked(project_id: str, accompaniment_volume_percent: int, use_converted: bool = False,
+                            previous_conversion: dict[str, Any] | None = None,
+                            use_full_song_accompaniment: bool = False) -> dict[str, Any]:
     project = _load_project(project_id)
     if project.get("status") != "ready":
         raise HTTPException(status_code=409, detail="工作区准备完成后才能合成整曲。")
+    if project.get("legacy_voice"):
+        raise HTTPException(status_code=409, detail="旧版人声使用了外部歌手，请先重新生成原唱人声。")
     draft = project.get("vocal_draft") or {}
-    if not draft:
+    if draft and not draft.get("generated_only"):
+        raise HTTPException(status_code=409, detail="旧版人声含有原唱，请先按时间轴重新拼接人声。")
+    if not draft and not (use_converted and _public_conversion(project)):
         raise HTTPException(status_code=409, detail="请先生成并试听改词人声版。")
     with _connect() as connection:
         active = connection.execute(
-            "SELECT id FROM jobs WHERE project_id=? AND kind IN ('generate_song','generate_line','finalize','postprocess_vocals') AND status IN ('queued','running') LIMIT 1",
+            "SELECT id FROM jobs WHERE project_id=? AND kind IN ('generate_song','generate_line','finalize','postprocess_vocals','voice_conversion') AND status IN ('queued','running') LIMIT 1",
             (project_id,),
         ).fetchone()
     if active:
         raise HTTPException(status_code=409, detail="请等待改词人声处理完成后再合成。")
 
-    vocal_path = Path(draft.get("path", "")).resolve()
+    if use_converted and previous_conversion:
+        vocal_path = Path(previous_conversion.get("converted_vocals_path", "")).resolve()
+    else:
+        vocal_path = _converted_path(project) if use_converted else Path(draft.get("path", "")).resolve()
     session_root = _project_dir(project_id).resolve()
     if not vocal_path.is_relative_to(session_root) or not vocal_path.is_file():
         raise HTTPException(status_code=404, detail="改词人声试听文件不存在。")
@@ -2530,6 +2837,7 @@ def _mix_vocal_draft_locked(project_id: str, accompaniment_volume_percent: int) 
             vocal_path,
             accompaniment_volume_percent,
             output_name,
+            use_full_song_accompaniment=use_full_song_accompaniment,
         )
 
     latest_project = _load_project(project_id)
@@ -2543,11 +2851,16 @@ def _mix_vocal_draft_locked(project_id: str, accompaniment_volume_percent: int) 
         "steps": int(draft.get("steps", 32)),
         "pitch_shift": int(draft.get("pitch_shift", 0)),
         "accompaniment_volume_percent": int(accompaniment_volume_percent),
+        "use_full_song_accompaniment": use_full_song_accompaniment,
         "normalize_vocals": bool(draft.get("normalize_vocals", False)),
         "target_lufs": float(draft.get("target_lufs", -18.0)),
         "denoise_strength": int(draft.get("denoise_strength", 0)),
+        "voice_converted": use_converted,
+        "voice_conversion_id": ((previous_conversion.get("voice_conversion_id") if previous_conversion else
+                                 (project.get("voice_conversion") or {}).get("id")) if use_converted else None),
+        "converted_vocals_path": str(vocal_path) if use_converted else None,
         "changed_lines": int(draft.get("changed_lines", 0)),
-        "created_at": _now(),
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
     }
     latest_project["last_generation"] = last_generation
     _save_project(latest_project)
@@ -2558,9 +2871,11 @@ def _mix_vocal_draft_locked(project_id: str, accompaniment_volume_percent: int) 
                 "steps",
                 "pitch_shift",
                 "accompaniment_volume_percent",
+                "use_full_song_accompaniment",
                 "normalize_vocals",
                 "target_lufs",
                 "denoise_strength",
+                "voice_converted", "voice_conversion_id",
                 "changed_lines",
                 "created_at",
             )
@@ -2572,7 +2887,8 @@ def _mix_vocal_draft_locked(project_id: str, accompaniment_volume_percent: int) 
 def mix_vocal_draft(
     project_id: str, request: VocalMixRequest
 ) -> dict[str, Any]:
-    return _mix_vocal_draft(project_id, request.accompaniment_volume_percent)
+    return _mix_vocal_draft(project_id, request.accompaniment_volume_percent, request.use_converted,
+                            use_full_song_accompaniment=request.use_full_song_accompaniment)
 
 
 @app.post("/api/projects/{project_id}/remix")
@@ -2583,8 +2899,13 @@ def remix_generated_song(project_id: str, request: RemixRequest) -> dict[str, An
     generation = project.get("last_generation")
     if not generation:
         raise HTTPException(status_code=409, detail="当前工作区还没有可重新混音的整曲。")
-    if project.get("vocal_draft"):
-        return _mix_vocal_draft(project_id, request.accompaniment_volume_percent)
+    full_song = (request.use_full_song_accompaniment if request.use_full_song_accompaniment is not None
+                 else bool(generation.get("use_full_song_accompaniment", False)))
+    if project.get("legacy_voice"):
+        raise HTTPException(status_code=409, detail="旧版人声使用了外部歌手，请先重新生成原唱人声。")
+    if project.get("vocal_draft") or generation.get("converted_vocals_path"):
+        return _mix_vocal_draft(project_id, request.accompaniment_volume_percent, bool(generation.get("voice_converted")),
+                                generation if generation.get("converted_vocals_path") else None, full_song)
 
     with _connect() as connection:
         active = connection.execute(
@@ -2623,6 +2944,7 @@ def remix_generated_song(project_id: str, request: RemixRequest) -> dict[str, An
             changed,
             volume,
             output_name,
+            use_full_song_accompaniment=full_song,
         )
 
     with _LYRICS_DRAFT_SAVE_LOCK:
@@ -2635,6 +2957,7 @@ def remix_generated_song(project_id: str, request: RemixRequest) -> dict[str, An
             "path": str(output_path),
             "run_id": manifest.get("run_id") or run_dir.name,
             "accompaniment_volume_percent": volume,
+            "use_full_song_accompaniment": full_song,
             "created_at": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
         })
         _save_project(latest_project)
@@ -2643,6 +2966,7 @@ def remix_generated_song(project_id: str, request: RemixRequest) -> dict[str, An
             "steps": latest_generation.get("steps"),
             "pitch_shift": latest_generation.get("pitch_shift", 0),
             "accompaniment_volume_percent": volume,
+            "use_full_song_accompaniment": full_song,
             "changed_lines": latest_generation.get("changed_lines"),
             "created_at": latest_generation["created_at"],
         }

@@ -34,11 +34,16 @@ The singing backend is [YingMusic-Singer-Plus](https://github.com/ASLP-lab/YingM
 
 | Workflow | What you can do |
 | --- | --- |
-| 🎙️ Lyric rewriting | Separate vocals and accompaniment, edit lyrics line by line, adjust each line's timing, and preview a re-sung line. |
-| 🎼 MIDI lyric filling | Import MIDI, audition the melody, enter lyrics by phrase, and use the same singer reference across generated phrases. |
+| 🎙️ Lyric rewriting | Separate the tracks, edit lyrics and timing, and preview each line using the original singer. The reference defaults to the corresponding line and can be changed to another line in the same song. |
+| 🎼 MIDI lyric filling | Audition the melody and enter lyrics by phrase. MIDI has no original singer, so all phrases use a fixed base voice. |
 | ✍️ Lyric recognition | Create an editable timestamped draft with local Whisper large-v3, or provide your own LRC. Recognition can mishear singing, so review the text and timing. |
-| 🎧 Full-song rendering | Keep unchanged vocals and the original accompaniment while replacing edited lines and joining the result. |
-| 💾 Local workspaces | Keep projects, lyric drafts, singer profiles, and job history on your computer. |
+| 🎧 Full-song rendering | Render all lyrics once. Edit a line or its timing and re-render just the affected phrases. Reuse dry preview takes and preserve silent gaps when joining the vocals. |
+| 🎤 Voice conversion | Convert vocals from a rewrite, MIDI render, or standalone upload with a user-imported So-VITS-SVC 4.1 singer. Audition and mix with backing audio. |
+| 💾 Local workspaces | Keep projects, lyric drafts, So-VITS-SVC models, and job history on your computer. |
+
+**Edit lyrics → Render vocals → Change voice (optional) → Mix and export.** YingMusic-Singer-Plus generates the vocal stem. Pick a different singer only in So-VITS-SVC. In the final step, choose the base or converted vocal, set the backing level and export the mix. Older projects with an external Plus singer need a fresh vocal render before conversion or mixing.
+
+Open **换声歌手库** (voice library) in the sidebar to install the optional runtime and ContentVec/RMVPE assets. Select the singer’s `.pth` weights and matching JSON configuration directly, or import a ZIP containing both. No training dataset or `train` section is needed. Conversion supports `vec768l12` and `vec256l9` models. Voice conversion uses the rendered phrase boundaries for rewrites and MIDI by default. It skips gaps and splits phrases longer than 12 seconds into overlapping windows. Fixed 4, 8 and 12 second windows remain available. The GPU queue runs one task at a time, releases singing and separation models before conversion, and frees conversion memory when the child process exits. Automatic mode can fall back to CPU when VRAM is low or exhausted. Open **Voice conversion** for standalone vocal and backing uploads. MIDI and standalone backing audio starts at time zero and can be mixed at an adjustable level.
 
 <a id="community"></a>
 

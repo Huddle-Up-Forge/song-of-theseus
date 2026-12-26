@@ -5,6 +5,7 @@ venv
 env
 frontend/node_modules
 frontend/dist
+logs/
 outputs
 ckpts
 data

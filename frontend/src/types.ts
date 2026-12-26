@@ -25,16 +25,24 @@ export type Job = {
 };
 
 export type Project = {
+  render_settings?: {
+    steps?: number; pitch_shift?: number; normalize_vocals?: boolean; target_lufs?: number;
+    denoise_strength?: number; accompaniment_volume_percent?: number; suggested_accompaniment_volume_percent?: number;
+    use_full_song_accompaniment?: boolean;
+  };
+  phrase_count?: number;
   id: string;
   title?: string;
   status: 'preparing' | 'ready' | 'failed' | string;
   lyrics_source?: string;
-  singer_profile?: { id: string; name: string; updated_at?: string } | null;
+  legacy_voice?: boolean;
+  voice_conversion: VoiceConversion | null;
   duration: number;
   segments: Segment[];
   created_at: string;
-  last_generation: { steps: number; pitch_shift?: number; accompaniment_volume_percent?: number; normalize_vocals?: boolean; target_lufs?: number; denoise_strength?: number; changed_lines: number; created_at: string } | null;
+  last_generation: { steps: number; pitch_shift?: number; accompaniment_volume_percent?: number; use_full_song_accompaniment?: boolean; normalize_vocals?: boolean; target_lufs?: number; denoise_strength?: number; voice_converted?: boolean; voice_conversion_id?: string | null; changed_lines: number; created_at: string } | null;
   vocal_draft: {
+    generated_only?: boolean | null;
     run_id: string;
     steps: number;
     pitch_shift?: number;
@@ -49,14 +57,36 @@ export type Project = {
   jobs: Job[];
 };
 
-export type SingerProfile = {
+export type VoiceConversion = {
+  id: string;
+  voice_model_id: string;
+  voice_name: string;
+  speaker: string;
+  semitones: number;
+  device?: 'auto' | 'cuda' | 'cpu';
+  chunk_seconds?: 4 | 8 | 12;
+  chunk_mode?: 'phrases' | 'fixed' | null;
+  created_at: string;
+};
+
+export type VoiceModel = {
   id: string;
   name: string;
-  reference_text: string;
-  duration: number;
+  encoder: string;
+  sample_rate: number;
+  speakers: Record<string, number>;
   created_at: string;
-  updated_at: string;
-  audio_url: string;
+};
+
+export type VoiceSetup = {
+  status: string;
+  progress: number;
+  message: string;
+  error: string;
+  runtime_ready: boolean;
+  assets_ready: boolean;
+  model_dir: string;
+  assets: { name: string; ready: boolean; url: string }[];
 };
 
 export type MidiTrack = {
@@ -79,6 +109,7 @@ export type MidiLyricLine = {
   id: string;
   original: string;
   edited: string;
+  allocationUnits?: number;
   /** User-corrected phrase start in seconds; absent means use the lyric-to-MIDI allocation. */
   startOverride?: number;
 };
@@ -102,6 +133,8 @@ export type MidiSection = {
 };
 
 export type MidiProject = {
+  render_settings?: Project['render_settings'];
+  phrase_count?: number;
   id: string;
   title?: string;
   status: string;
@@ -111,9 +144,25 @@ export type MidiProject = {
   tracks: MidiTrack[];
   selected_track_index: number;
   segments: MidiSection[];
-  singer_profile: Project['singer_profile'];
+  legacy_voice?: boolean;
+  voice_conversion: VoiceConversion | null;
+  midi_accompaniment: { name: string } | null;
+  mixed: boolean;
+  midi_mix: { volume: number; use_converted: boolean };
   lrc_draft?: { source: string; lines: MidiLyricLine[]; enabled: boolean } | null;
   created_at: string;
+  last_generation: Project['last_generation'];
+  jobs: Job[];
+};
+
+export type VoiceProject = {
+  id: string;
+  title?: string;
+  workflow_type: 'voice';
+  duration: number;
+  voice_filename: string;
+  voice_conversion: VoiceConversion | null;
+  accompaniment_name: string | null;
   last_generation: Project['last_generation'];
   jobs: Job[];
 };
@@ -156,7 +205,7 @@ export type SetupModels = {
 
 export type WorkspaceSummary = {
   id: string;
-  workflow_type: 'rewrite' | 'midi';
+  workflow_type: 'rewrite' | 'midi' | 'voice';
   title: string;
   status: string;
   duration: number;

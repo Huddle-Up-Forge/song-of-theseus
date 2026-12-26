@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioLines, Check, ChevronRight, Download, FileMusic, LoaderCircle,
-  Mic2, Music2, Play, Plus, Radio, Sparkles, Square, Upload, WandSparkles, X,
+  Mic2, Music2, Play, Plus, Radio, Square, Upload, WandSparkles, X,
 } from 'lucide-react';
 import { api, uploadMidiProject, watchJob } from './api';
-import type { Job, MidiLyricLine, MidiLyricLinePayload, MidiNote, MidiProject, MidiSection, SingerProfile } from './types';
+import VoiceConversionPanel from './VoiceConversionPanel';
+import AudioPlayer from './AudioPlayer';
+import type { Job, MidiLyricLine, MidiLyricLinePayload, MidiNote, MidiProject, MidiSection } from './types';
+import { FlowGuide, FlowNext, MixSource, RenderRequired, StudioFlow, useStudioFlow } from './StudioFlow';
 
 const LAST_MIDI_PROJECT = 'yingstudio:last-midi-project';
 const MIDI_DRAFT_PREFIX = 'yingstudio:midi-lyrics:';
@@ -99,7 +102,7 @@ function restoreLrcDraft(projectId: string) {
       && typeof (line as MidiLyricLine).id === 'string'
       && typeof (line as MidiLyricLine).original === 'string'
       && typeof (line as MidiLyricLine).edited === 'string'
-      && ((line as MidiLyricLine).startOverride === undefined
+      && ((line as MidiLyricLine).startOverride == null
         || (typeof (line as MidiLyricLine).startOverride === 'number' && Number.isFinite((line as MidiLyricLine).startOverride)))
     )) : [];
     return {
@@ -288,16 +291,15 @@ function MidiNoteRoll({ section, progress, playing }: { section: MidiSection; pr
 }
 
 type Props = {
-  singers: SingerProfile[];
-  selectedSingerId: string;
-  onSingerChange: (id: string) => void;
-  onOpenSingerManager: () => void;
-  refreshToken: number;
+  onOpenVoiceManager: () => void;
+  voiceRefresh: number;
   initialProjectId: string | null;
 };
 
-export default function MidiStudio({ singers, selectedSingerId, onSingerChange, onOpenSingerManager, refreshToken, initialProjectId }: Props) {
+export default function MidiStudio({ onOpenVoiceManager, voiceRefresh, initialProjectId }: Props) {
   const [project, setProject] = useState<MidiProject | null>(null);
+  const flow = useStudioFlow(project);
+  const ready = Boolean(project?.last_generation && !project.legacy_voice);
   const [midiFile, setMidiFile] = useState<File | null>(null);
   const [lrcSource, setLrcSource] = useState('');
   const [lrcLines, setLrcLines] = useState<MidiLyricLine[]>([]);
@@ -310,12 +312,29 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
   const [pitchShift, setPitchShift] = useState(0);
   const [loading, setLoading] = useState(true);
   const [trackSaving, setTrackSaving] = useState(false);
-  const [singerSaving, setSingerSaving] = useState(false);
+  const [mixVolume, setMixVolume] = useState(100);
+  const [mixSaving, setMixSaving] = useState(false);
+  const backingInput = useRef<HTMLInputElement>(null);
   const [error, setError] = useState('');
   const [toast, setToast] = useState('');
   const fileInput = useRef<HTMLInputElement>(null);
   const lrcFileInput = useRef<HTMLInputElement>(null);
   const eventSource = useRef<EventSource | null>(null);
+  useEffect(() => { setMixVolume(project?.midi_mix?.volume ?? 100); }, [project?.id, project?.midi_mix?.volume]);
+  const changeBacking = async (file?: File, remove = false) => {
+    if (!project) return;
+    setMixSaving(true); setError('');
+    try { setProject(remove ? await api.removeMidiAccompaniment(project.id) : await api.uploadMidiAccompaniment(project.id, file!)); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : '更新伴奏失败。'); }
+    finally { setMixSaving(false); }
+  };
+  const mixMidi = async (converted: boolean) => {
+    if (!project) return;
+    setMixSaving(true); setError('');
+    try { setProject(await api.mixMidi(project.id, mixVolume, converted)); setToast('歌曲已合成。'); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : '合成失败。'); throw cause; }
+    finally { setMixSaving(false); }
+  };
   const absoluteNotes = useMemo(() => (project?.segments || []).flatMap((section) => (
     (section.notes || []).map((note) => ({
       start: section.start + note.start,
@@ -327,15 +346,16 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
   const lrcMidiSections = useMemo(() => {
     const onsetGroups = groupMidiOnsets(absoluteNotes);
     const lyricCounts = lrcLines.map((line) => lyricUnitCount(line.edited));
-    const totalLyrics = lyricCounts.reduce((sum, count) => sum + count, 0);
-    const activeLineCount = lyricCounts.filter((count) => count > 0).length;
+    const allocation = lrcLines.map((line, index) => line.allocationUnits ?? lyricCounts[index]);
+    const totalLyrics = allocation.reduce((sum, count) => sum + count, 0);
+    const activeLineCount = allocation.filter((count) => count > 0).length;
     const boundaries = Array(lrcLines.length + 1).fill(0) as number[];
     let cursor = 0;
     let cumulativeLyrics = 0;
     let activePosition = 0;
     for (let index = 0; index < lrcLines.length; index += 1) {
       boundaries[index] = cursor;
-      const count = lyricCounts[index];
+      const count = allocation[index];
       if (count === 0 || totalLyrics === 0) {
         boundaries[index + 1] = cursor;
         continue;
@@ -476,11 +496,6 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
   }, [connectJob, initialProjectId]);
 
   useEffect(() => {
-    if (!refreshToken || !project) return;
-    void refreshProject(project.id).catch((cause) => setError(cause instanceof Error ? cause.message : '刷新 MIDI 工程失败。'));
-  }, [refreshToken, project?.id, refreshProject]);
-
-  useEffect(() => {
     if (!project) return;
     try {
       localStorage.setItem(
@@ -521,6 +536,8 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
 
   useEffect(() => {
     setLrcTimingDrafts({});
+    setSteps(project?.render_settings?.steps ?? 32);
+    setPitchShift(project?.render_settings?.pitch_shift ?? 0);
   }, [project?.id]);
 
   const newProject = () => {
@@ -552,7 +569,7 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
     setError('');
     setUploadProgress(0);
     try {
-      const created = await uploadMidiProject(midiFile, selectedSingerId, setUploadProgress);
+      const created = await uploadMidiProject(midiFile, setUploadProgress);
       localStorage.setItem(LAST_MIDI_PROJECT, created.id);
       window.history.replaceState(null, '', `/?project=${encodeURIComponent(created.id)}&type=midi`);
       setProject(created);
@@ -591,33 +608,20 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
     }
   };
 
-  const changeSinger = async (singerId: string) => {
-    if (!project || singerSaving) return;
-    setSingerSaving(true);
-    setError('');
-    try {
-      const result = await api.setProjectSinger(project.id, singerId || null);
-      onSingerChange(singerId);
-      setProject((current) => current ? {
-        ...current,
-        singer_profile: result.singer_profile,
-        last_generation: result.final_invalidated ? null : current.last_generation,
-      } : current);
-      setLinePreviewUrls({});
-      setToast(singerId ? `所有片段将固定使用「${result.singer_profile?.name}」。` : '所有片段将使用模型默认参考音色。');
-      window.setTimeout(() => setToast(''), 4500);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '更换歌手失败。');
-    } finally {
-      setSingerSaving(false);
-    }
-  };
-
   const updateLyrics = (index: number, text: string) => {
     setProject((current) => current ? {
       ...current,
+      last_generation: null,
+      voice_conversion: null,
       segments: current.segments.map((section, sectionIndex) => sectionIndex === index ? { ...section, edited: text } : section),
     } : current);
+  };
+
+  const invalidateRender = () => setProject((current) => current ? { ...current, last_generation: null, voice_conversion: null } : current);
+
+  const changeLyricMode = (enabled: boolean) => {
+    if (enabled !== useLrcLyrics) invalidateRender();
+    setUseLrcLyrics(enabled);
   };
 
   const importLrc = (source = lrcSource) => {
@@ -631,6 +635,7 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
     setLrcSource(source);
     setLrcLines(parsed);
     setUseLrcLyrics(true);
+    invalidateRender();
     setLinePreviewUrls({});
     setToast(`已载入 ${parsed.length} 句歌词；音符区间将按歌词字数从 MIDI 开头连续分配。`);
     window.setTimeout(() => setToast(''), 4500);
@@ -645,6 +650,7 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
   };
 
   const clearLrc = () => {
+    if (useLrcLyrics) invalidateRender();
     setLrcSource('');
     setLrcLines([]);
     setUseLrcLyrics(false);
@@ -652,7 +658,21 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
   };
 
   const updateLrcLine = (index: number, patch: Partial<MidiLyricLine>) => {
-    setLrcLines((current) => current.map((line, lineIndex) => lineIndex === index ? { ...line, ...patch } : line));
+    if (useLrcLyrics) invalidateRender();
+    setLrcLines((current) => current.map((line, lineIndex) => lineIndex === index ? {
+      ...line, allocationUnits: line.allocationUnits ?? lyricUnitCount(line.edited), ...patch,
+    } : line));
+    setLinePreviewUrls((current) => {
+      const next = { ...current };
+      delete next[index];
+      if ('startOverride' in patch) delete next[index - 1];
+      return next;
+    });
+  };
+
+  const reallocateMidi = () => {
+    if (useLrcLyrics) invalidateRender();
+    setLrcLines((current) => current.map((line) => ({ ...line, allocationUnits: lyricUnitCount(line.edited) })));
     setLinePreviewUrls({});
   };
 
@@ -736,14 +756,15 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
     }
   };
 
-  const generate = async () => {
+  const generate = async (forceRegenerate = false) => {
     if (!project) return;
     audition.stop();
     if (useLrcLyrics) {
       const missing = lrcLines.findIndex((line) => !line.edited.trim());
       if (missing >= 0) {
         setError(`请先填写第 ${missing + 1} 句歌词。`);
-        document.getElementById(`midi-lrc-line-${missing}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        flow.go('edit');
+        requestAnimationFrame(() => document.getElementById(`midi-lrc-line-${missing}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
         return;
       }
       const invalid = lrcMidiSections.findIndex((section) => (
@@ -752,7 +773,8 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
       ));
       if (invalid >= 0) {
         setError(`第 ${invalid + 1} 句没有获得有效的连续 MIDI 音符区间；请检查该句歌词字数，或合并/拆分相邻句子。`);
-        document.getElementById(`midi-lrc-line-${invalid}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        flow.go('edit');
+        requestAnimationFrame(() => document.getElementById(`midi-lrc-line-${invalid}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
         return;
       }
       setError('');
@@ -767,6 +789,7 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
           })),
           steps,
           pitchShift,
+          forceRegenerate,
         );
         const queued: Job = {
           id: result.job_id,
@@ -782,7 +805,7 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
           updated_at: new Date().toISOString(),
         };
         setActiveJob(queued);
-        setProject((current) => current ? { ...current, last_generation: null } : current);
+        setProject((current) => current ? { ...current, last_generation: null, voice_conversion: null } : current);
         connectJob(result.job_id, project.id);
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : 'LRC 逐句生成任务提交失败。');
@@ -792,7 +815,8 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
     const missing = project.segments.findIndex((section) => section.has_notes && !section.edited.trim());
     if (missing >= 0) {
       setError(`请先填写第 ${missing + 1} 段歌词。`);
-      document.getElementById(`midi-section-${missing}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        flow.go('edit');
+        requestAnimationFrame(() => document.getElementById(`midi-section-${missing}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
       return;
     }
     setError('');
@@ -802,6 +826,7 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
         project.segments.map((section) => section.edited),
         steps,
         pitchShift,
+        forceRegenerate,
       );
       const queued: Job = {
         id: result.job_id,
@@ -817,7 +842,7 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
         updated_at: new Date().toISOString(),
       };
       setActiveJob(queued);
-      setProject((current) => current ? { ...current, last_generation: null } : current);
+      setProject((current) => current ? { ...current, last_generation: null, voice_conversion: null } : current);
       connectJob(result.job_id, project.id);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '生成任务提交失败。');
@@ -836,7 +861,8 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
 
   const isBusy = activeJob?.kind === 'midi_generate_song' && (activeJob.status === 'queued' || activeJob.status === 'running');
   const isPreviewBusy = activeJob?.kind === 'midi_preview' && (activeJob.status === 'queued' || activeJob.status === 'running');
-  const isAnyInferenceBusy = isBusy || isPreviewBusy;
+  const isVoiceBusy = activeJob?.kind === 'voice_conversion' && ['queued', 'running'].includes(activeJob.status);
+  const isAnyInferenceBusy = isBusy || isPreviewBusy || isVoiceBusy || mixSaving;
   const melodicTracks = project?.tracks.filter((track) => !track.is_drum && track.note_count > 0) || [];
   const filledSections = useLrcLyrics
     ? lrcLines.filter((line) => line.edited.trim()).length
@@ -846,14 +872,14 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
 
   return (
     <>
-      <section className="page-hero midi-hero">
+      {!project && <section className="page-hero midi-hero">
         <div>
           <div className="eyebrow"><span className="eyebrow-line" />MELODY IN, LYRICS ON <span className="eyebrow-mono">/ MIDI 填词</span></div>
-          <h1>把旋律交给 MIDI，<em>把声音留给歌手。</em></h1>
-          <p>上传旋律 MIDI，按自动切分的乐句填词；所有片段复用同一歌手，最后拼成整曲。</p>
+          <h1>跟着旋律，<em>逐句填词。</em></h1>
+          <p>上传 MIDI，试听旋律，按乐句填词。先生成整轨基础人声，再选择是否换声。</p>
         </div>
         <div className="hero-art" aria-hidden="true"><div className="hero-ring ring-one" /><div className="hero-ring ring-two" /><div className="hero-core"><FileMusic size={25} /></div><span className="hero-orbit orbit-a" /><span className="hero-orbit orbit-b" /><span className="hero-orbit orbit-c" /></div>
-      </section>
+      </section>}
 
       {error && <div className="alert alert-error"><X size={17} /><span>{error}</span><button onClick={() => setError('')} aria-label="关闭错误"><X size={15} /></button></div>}
       {toast && <div className="toast"><Check size={16} />{toast}<button onClick={() => setToast('')} aria-label="关闭提示"><X size={14} /></button></div>}
@@ -861,8 +887,7 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
       {!project ? (
         <section className="upload-grid midi-upload-grid">
           <div className="panel upload-panel midi-upload-panel">
-            <div className="panel-heading"><div><div className="step-chip">01 <span>MIDI INPUT</span></div><h2>新建 MIDI 填词工程</h2><p>上传含旋律音符的 Standard MIDI 文件，模型按音符合成演唱。</p></div><span className="panel-index">01 / 03</span></div>
-            <div className="singer-select-row"><div className="singer-select-copy"><span className="singer-select-icon"><Mic2 size={16} /></span><div><b>统一歌手</b><small>{selectedSingerId ? '同一份参考音频会用于每个 MIDI 片段' : '当前使用模型默认参考音色，也可管理自己的歌手'}</small></div></div><select aria-label="MIDI 工程歌手" value={selectedSingerId} onChange={(event) => onSingerChange(event.target.value)}><option value="">模型默认参考音色</option>{singers.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select><button className="button button-quiet" onClick={onOpenSingerManager}><Mic2 size={13} />管理</button></div>
+            <div className="panel-heading"><div><div className="step-chip">MIDI INPUT</div><h2>新建 MIDI 填词工程</h2><p>上传含旋律音符的 Standard MIDI 文件，再选择主旋律音轨。</p></div></div>
             <div className={`dropzone midi-dropzone ${midiFile ? 'dropzone-loaded' : ''}`} onDragOver={(event) => { event.preventDefault(); event.currentTarget.classList.add('dropzone-active'); }} onDragLeave={(event) => event.currentTarget.classList.remove('dropzone-active')} onDrop={(event) => { event.preventDefault(); event.currentTarget.classList.remove('dropzone-active'); const file = event.dataTransfer.files[0]; if (file) setMidiFile(file); }} onClick={() => fileInput.current?.click()}>
               <input ref={fileInput} type="file" accept=".mid,.midi,audio/midi,audio/x-midi" hidden onChange={(event) => setMidiFile(event.target.files?.[0] || null)} />
               <div className="drop-icon">{midiFile ? <FileMusic size={22} /> : <Upload size={22} />}</div>
@@ -872,33 +897,32 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
             <div className="upload-footer"><div className="privacy-note"><Radio size={14} />MIDI 与歌声都只在本机处理</div><button className="button button-primary" disabled={uploadProgress !== null} onClick={() => void upload()}>{uploadProgress !== null ? <><LoaderCircle className="spin" size={16} />读取中 {uploadProgress}%</> : <>读取 MIDI 并填词<ChevronRight size={16} /></>}</button></div>
             {uploadProgress !== null && <div className="upload-progress"><span style={{ width: `${uploadProgress}%` }} /></div>}
           </div>
-          <div className="panel explainer-panel midi-explainer">
-            <div className="step-chip">FLOW <span>3 STEPS</span></div>
-            <h3>旋律、歌词、歌手<br /><em>逐段组合成歌。</em></h3>
-            <div className="flow-list"><div className="flow-step"><span className="flow-number">01</span><span className="flow-connector" /><div><b>读取音符</b><small>自动选择主旋律，可手动切换音轨</small></div><Music2 size={17} /></div><div className="flow-step"><span className="flow-number">02</span><span className="flow-connector" /><div><b>按段填词</b><small>自动按节拍切分，歌词由你校对</small></div><FileMusic size={17} /></div><div className="flow-step"><span className="flow-number">03</span><div><b>同声线生成</b><small>复用一份歌手参考并拼成 WAV</small></div><Sparkles size={17} /></div></div>
-            <div className="explainer-foot"><span className="tiny-wave">▂ ▄ ▆ ▃ ▇ ▄ ▂ ▅ ▃ ▇ ▄ ▂ ▆ ▃ ▅</span><span>YINGMUSIC · MIDI INFERENCE</span></div>
-          </div>
+          <FlowGuide midi />
         </section>
       ) : (
         <>
           <section className="panel midi-source-strip">
             <div className="source-cover"><div className="cover-orbit" /><FileMusic size={21} /></div>
-            <div className="midi-source-title"><span className="micro-label">MIDI TRACK <span className="source-live"><i /> READY</span></span><b>{project.midi_filename}</b><small>{clock(project.duration)} · {project.segments.filter((section) => section.has_notes).length} 个有音符片段 · {melodicTracks.length} 条旋律音轨</small></div>
+            <div className="midi-source-title"><span className="micro-label">MIDI TRACK <span className="source-live"><i /> READY</span></span><b>{project.title || project.midi_filename}</b><small>{clock(project.duration)} · {project.segments.filter((section) => section.has_notes).length} 个有音符片段 · {melodicTracks.length} 条旋律音轨</small></div>
             <label className="midi-control-label">主旋律音轨<select value={project.selected_track_index} onChange={(event) => void changeTrack(Number(event.target.value))} disabled={trackSaving || isAnyInferenceBusy}>{melodicTracks.map((track) => <option key={track.index} value={track.index}>{track.name} · {track.note_count} 音符</option>)}</select></label>
-            <label className="midi-control-label midi-singer-control">统一歌手<select aria-label="当前 MIDI 工程统一歌手" value={project.singer_profile?.id || ''} onChange={(event) => void changeSinger(event.target.value)} disabled={singerSaving || isAnyInferenceBusy}><option value="">模型默认参考音色</option>{project.singer_profile && !singers.some((profile) => profile.id === project.singer_profile?.id) && <option value={project.singer_profile.id}>{project.singer_profile.name}（资料已移除）</option>}{singers.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select></label>
             <button className="button button-quiet" onClick={newProject}><Plus size={15} />新建</button>
           </section>
 
-          {isAnyInferenceBusy && <section className="panel midi-job-banner"><div className="waiting-icon"><LoaderCircle className="spin" size={20} /></div><div><b>{activeJob?.label || 'MIDI 歌声生成中'}</b><p>{isPreviewBusy ? '逐句试听使用当前统一歌手；GPU 单路运行。' : 'GPU 单路顺序处理，期间所有句子都会沿用当前歌手。'}</p></div><div className="midi-job-progress"><b>{Math.round((activeJob?.progress || 0) * 100)}%</b><span><i style={{ width: `${Math.max(3, (activeJob?.progress || 0) * 100)}%` }} /></span></div><button className="button button-danger" onClick={() => void cancel()}><Square size={13} fill="currentColor" />停止</button></section>}
+          {(isBusy || isPreviewBusy) && <section className="panel midi-job-banner"><div className="waiting-icon"><LoaderCircle className="spin" size={20} /></div><div><b>{activeJob?.label || 'MIDI 歌声生成中'}</b><p>{isPreviewBusy ? '逐句试听使用当前统一歌手；GPU 单路运行。' : 'GPU 单路顺序处理，期间所有句子都会沿用当前歌手。'}</p></div><div className="midi-job-progress"><b>{Math.round((activeJob?.progress || 0) * 100)}%</b><span><i style={{ width: `${Math.max(3, (activeJob?.progress || 0) * 100)}%` }} /></span></div><button className="button button-danger" onClick={() => void cancel()}><Square size={13} fill="currentColor" />停止</button></section>}
 
-          <section className="midi-editor-layout">
-            <div className="midi-editor-main">
+          <StudioFlow flow={flow} mode="midi" ready={ready} mixed={Boolean(project.mixed && ready)}
+            voice={project.voice_conversion?.voice_name} onLeaveEdit={audition.stop}
+            count={useLrcLyrics ? lrcLines.length : project.segments.filter(section => section.has_notes).length} />
+          {project.legacy_voice && <div className="studio-notice">旧版歌手不会用于新生成的乐句。请先用固定基础音色重新生成，再进行换声或混音。</div>}
+              {activeJob && !isBusy && activeJob.kind === 'midi_generate_song' && activeJob.status === 'failed' && <div className="alert alert-error"><X size={16} /><span>{activeJob.error || activeJob.label}</span></div>}
+              {activeJob?.kind === 'voice_conversion' && activeJob.status !== 'succeeded' && <section className="panel midi-job-banner"><div className="waiting-icon"><LoaderCircle size={20} className={['queued', 'running'].includes(activeJob.status) ? 'spin' : ''} /></div><div><b>{activeJob.label}</b>{activeJob.error && <p>{activeJob.error}</p>}</div><div className="midi-job-progress"><b>{Math.round(activeJob.progress * 100)}%</b><span><i style={{ width: `${Math.max(3, activeJob.progress * 100)}%` }} /></span></div>{isVoiceBusy && <button className="button button-danger" onClick={() => void cancel()}><Square size={13} />停止</button>}</section>}
+          <div className="studio-stage" hidden={flow.stage !== 'edit'}>
               <div className="panel midi-lyrics-panel">
-                <div className="midi-panel-heading"><div><div className="step-chip">02 <span>LYRIC MAPPING</span></div><h2>{useLrcLyrics ? '按 LRC 一句一句填词' : '按旋律段落填写歌词'}</h2><p>{useLrcLyrics ? 'LRC 时间戳忽略；初始句子起点按歌词字数映射 MIDI 音符。可手动修订起点，上一句结束点会同步跟随。' : '每个文本框对应一段 MIDI 旋律；模型会在段内自动把歌词映射到音符。长曲按节拍切成不超过 38 秒的片段。'}</p></div><div className="midi-section-count"><b>{(useLrcLyrics ? lrcLines.length : project.segments.length).toString().padStart(2, '0')}</b><span>{useLrcLyrics ? '歌词句' : '乐句段'}</span></div></div>
+                <div className="midi-panel-heading"><div><div className="step-chip">01 <span>LYRIC MAPPING</span></div><h2>{useLrcLyrics ? '按 LRC 一句一句填词' : '按旋律段落填写歌词'}</h2><p>{useLrcLyrics ? 'LRC 时间戳忽略；初始句子起点按歌词字数映射 MIDI 音符。可手动修订起点，上一句结束点会同步跟随。' : '每个文本框对应一段 MIDI 旋律；模型会在段内自动把歌词映射到音符。长曲按节拍切成不超过 38 秒的片段。'}</p></div><div className="midi-section-count"><b>{(useLrcLyrics ? lrcLines.length : project.segments.length).toString().padStart(2, '0')}</b><span>{useLrcLyrics ? '歌词句' : '乐句段'}</span></div></div>
                 <div className="midi-lrc-import">
                   <div className="midi-lrc-import-head"><div><b>用 LRC 参考分句</b><small>按歌词字数映射音符；可逐句修订起点，前一句结束点自动同步。</small></div><input ref={lrcFileInput} type="file" accept=".lrc,.txt,text/plain" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) void loadLrcFile(file); event.target.value = ''; }} /><button className="button button-quiet" onClick={() => lrcFileInput.current?.click()} disabled={isAnyInferenceBusy}><Upload size={13} />导入 LRC</button></div>
                   <textarea className="midi-lrc-source" value={lrcSource} onChange={(event) => setLrcSource(event.target.value)} rows={3} placeholder={'也可以直接粘贴带时间戳的 LRC，例如：\n[00:12.30]第一句歌词\n[00:16.80]第二句歌词'} disabled={isAnyInferenceBusy} aria-label="LRC 歌词内容" />
-                  <div className="midi-lrc-import-footer"><span>{lrcLines.length ? `已载入 ${lrcLines.length} 句 · ${lrcMappingStats.lyricUnits} 字/词 → ${lrcMappingStats.midiOnsets} 个 MIDI 起点${lrcMappingStats.lyricUnits !== lrcMappingStats.midiOnsets ? `（相差 ${Math.abs(lrcMappingStats.lyricUnits - lrcMappingStats.midiOnsets)}）` : ''} · 改字会重新分配整条音符序列` : '支持标准 LRC；时间标签仅帮助识别歌词行'}</span><div><button className="button button-quiet" onClick={() => importLrc()} disabled={isAnyInferenceBusy || !lrcSource.trim()}><FileMusic size={13} />解析并按句填词</button>{lrcLines.length > 0 && <><div className="midi-mode-toggle"><button className={useLrcLyrics ? 'selected' : ''} onClick={() => setUseLrcLyrics(true)}>LRC 逐句</button><button className={!useLrcLyrics ? 'selected' : ''} onClick={() => setUseLrcLyrics(false)}>MIDI 分段</button></div><button className="text-button midi-clear-lrc" onClick={clearLrc} disabled={isAnyInferenceBusy}>清空 LRC</button></>}</div></div>
+                  <div className="midi-lrc-import-footer"><span>{lrcLines.length ? `已载入 ${lrcLines.length} 句 · ${lrcMappingStats.lyricUnits} 字/词 → ${lrcMappingStats.midiOnsets} 个 MIDI 起点${lrcMappingStats.lyricUnits !== lrcMappingStats.midiOnsets ? `（相差 ${Math.abs(lrcMappingStats.lyricUnits - lrcMappingStats.midiOnsets)}）` : ''} · 改词保留分句` : '支持标准 LRC；时间标签仅帮助识别歌词行'}</span><div><button className="button button-quiet" onClick={() => importLrc()} disabled={isAnyInferenceBusy || !lrcSource.trim()}><FileMusic size={13} />解析并按句填词</button>{lrcLines.length > 0 && <><div className="midi-mode-toggle"><button className={useLrcLyrics ? 'selected' : ''} onClick={() => changeLyricMode(true)}>LRC 逐句</button><button className={!useLrcLyrics ? 'selected' : ''} onClick={() => changeLyricMode(false)}>MIDI 分段</button></div><button className="text-button" onClick={reallocateMidi} disabled={isAnyInferenceBusy || lrcLines.some((line) => !lyricUnitCount(line.edited))} title="按当前字数重排音符，保留手动校准的起点">按字数重排</button><button className="text-button midi-clear-lrc" onClick={clearLrc} disabled={isAnyInferenceBusy}>清空 LRC</button></>}</div></div>
                 </div>
                 {melodicTracks.length > 1 && <div className="midi-track-note"><Music2 size={14} />MIDI 含多条旋律音轨；当前选中「{project.tracks.find((track) => track.index === project.selected_track_index)?.name}」。鼓组不会送入歌声模型。</div>}
                 <div className="midi-audition-toolbar">
@@ -916,9 +940,9 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
                     const phrasePlaying = audition.playingSectionIndex === playingIndex;
                     const previewRunning = isPreviewBusy && activeJob?.line_index === index;
                     return <article className="midi-lrc-line-card" id={`midi-lrc-line-${index}`} key={line.id}>
-                      <div className="midi-lrc-line-heading"><span className="midi-section-number">{(index + 1).toString().padStart(2, '0')}</span><label className="midi-lrc-time-edit"><input type="text" value={lrcTimingDrafts[line.id] ?? formatMidiTimestamp(section.start)} onChange={(event) => setLrcTimingDrafts((current) => ({ ...current, [line.id]: event.target.value }))} onBlur={(event) => commitLrcStart(index, event.currentTarget.value)} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} onClick={(event) => event.stopPropagation()} disabled={isAnyInferenceBusy} title="编辑此句开始时间；结束时间自动与下一句衔接" aria-label={`第 ${index + 1} 句开始时间，格式分:秒.百分秒`} />{line.startOverride !== undefined && <button type="button" className="midi-lrc-time-reset" onClick={() => updateLrcLine(index, { startOverride: undefined })} disabled={isAnyInferenceBusy} aria-label={`第 ${index + 1} 句恢复自动起点`}>恢复自动</button>}<span>→ {formatMidiTimestamp(section.end)}</span></label><small>歌词 {section.lyric_count} 字/词 · 当前区间 {section.onset_count} 个音符起点 / {section.note_count} 个 MIDI 音符</small></div>
+                      <div className="midi-lrc-line-heading"><span className="midi-section-number">{(index + 1).toString().padStart(2, '0')}</span><label className="midi-lrc-time-edit"><input type="text" value={lrcTimingDrafts[line.id] ?? formatMidiTimestamp(section.start)} onChange={(event) => setLrcTimingDrafts((current) => ({ ...current, [line.id]: event.target.value }))} onBlur={(event) => commitLrcStart(index, event.currentTarget.value)} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} onClick={(event) => event.stopPropagation()} disabled={isAnyInferenceBusy} title="编辑此句开始时间；结束时间自动与下一句衔接" aria-label={`第 ${index + 1} 句开始时间，格式分:秒.百分秒`} />{line.startOverride != null && <button type="button" className="midi-lrc-time-reset" onClick={() => updateLrcLine(index, { startOverride: undefined })} disabled={isAnyInferenceBusy} aria-label={`第 ${index + 1} 句恢复自动起点`}>恢复自动</button>}<span>→ {formatMidiTimestamp(section.end)}</span></label><small>歌词 {section.lyric_count} 字/词 · 当前区间 {section.onset_count} 个音符起点 / {section.note_count} 个 MIDI 音符</small></div>
                       <textarea className="midi-lrc-line-text" value={line.edited} onChange={(event) => updateLrcLine(index, { edited: event.target.value })} maxLength={500} rows={2} placeholder={`第 ${index + 1} 句歌词`} aria-label={`LRC 第 ${index + 1} 句歌词`} disabled={isAnyInferenceBusy} />
-                      <div className="midi-lrc-line-actions"><button className="button button-phrase-audition" onClick={() => phrasePlaying ? audition.stop() : void audition.play(playingIndex)} disabled={isAnyInferenceBusy || !section.has_notes}>{phrasePlaying ? <><Square size={11} fill="currentColor" />停止旋律</> : <><Play size={11} fill="currentColor" />试听 MIDI</>}</button><button className="button button-line-render" onClick={() => void previewLrcLine(index)} disabled={isAnyInferenceBusy || !line.edited.trim() || !section.has_notes}>{previewRunning ? <><LoaderCircle className="spin" size={12} />生成中</> : <><WandSparkles size={12} />生成重唱试听</>}</button>{linePreviewUrls[index] && <audio className="midi-line-audio" controls preload="metadata" src={linePreviewUrls[index]} aria-label={`第 ${index + 1} 句重唱试听`} />}</div>
+                      <div className="midi-lrc-line-actions"><button className="button button-phrase-audition" onClick={() => phrasePlaying ? audition.stop() : void audition.play(playingIndex)} disabled={isAnyInferenceBusy || !section.has_notes}>{phrasePlaying ? <><Square size={11} fill="currentColor" />停止旋律</> : <><Play size={11} fill="currentColor" />试听 MIDI</>}</button><button className="button button-line-render" onClick={() => void previewLrcLine(index)} disabled={isAnyInferenceBusy || !line.edited.trim() || !section.has_notes}>{previewRunning ? <><LoaderCircle className="spin" size={12} />生成中</> : <><WandSparkles size={12} />生成重唱试听</>}</button>{linePreviewUrls[index] && <AudioPlayer variant="source" src={linePreviewUrls[index]} label={`第 ${index + 1} 句重唱试听`} />}</div>
                       <MidiNoteRoll section={section} progress={phrasePlaying ? audition.playbackTime : 0} playing={phrasePlaying} />
                     </article>;
                   })}
@@ -931,27 +955,39 @@ export default function MidiStudio({ singers, selectedSingerId, onSingerChange, 
                   ))}
                 </div>}
               </div>
-
+          </div>
+          {flow.stage === 'render' && <div className="studio-stage">
               <section className="panel midi-render-panel">
-                <div className="midi-render-copy"><div className="step-chip">03 <span>GENERATE & JOIN</span></div><h2>用同一歌手生成整曲</h2><p>每段都会使用工程中的同一份歌手参考音频和参考歌词，随后按 MIDI 的时间顺序拼接。</p></div>
+                <div className="midi-render-copy"><div className="step-chip">02 <span>GENERATE & JOIN</span></div><h2>拼接 MIDI 人声</h2><p>整轨使用固定基础音色，复用未改动的乐句。需要换声时在下一步选择歌手。</p></div>
                 <div className="midi-render-controls">
                   <label className="midi-slider-label" htmlFor="midi-step-range"><span>扩散步数</span><b>{steps}<small> / 64</small></b></label>
                   <input id="midi-step-range" type="range" min="8" max="64" step="4" value={steps} onChange={(event) => setSteps(Number(event.target.value))} disabled={isAnyInferenceBusy} />
                   <label className="midi-slider-label midi-pitch-label" htmlFor="midi-pitch-range"><span>整体移调</span><b>{pitchShift > 0 ? `+${pitchShift}` : pitchShift} <small>半音</small></b></label>
                   <input id="midi-pitch-range" type="range" min="-12" max="12" step="1" value={pitchShift} onChange={(event) => setPitchShift(Number(event.target.value))} disabled={isAnyInferenceBusy} />
                 </div>
-                <div className="midi-generate-action"><span>已填写 {filledSections}/{useLrcLyrics ? lrcLines.length : project.segments.filter((section) => section.has_notes).length} 句</span>{isAnyInferenceBusy ? <button className="button button-danger" onClick={() => void cancel()}><Square size={14} fill="currentColor" />停止任务</button> : <button className="button button-primary" onClick={() => void generate()} disabled={useLrcLyrics && !lrcLines.length}><WandSparkles size={16} />开始生成并拼接</button>}</div>
+                <div className="midi-generate-action"><span>已填写 {filledSections}/{useLrcLyrics ? lrcLines.length : project.segments.filter((section) => section.has_notes).length} 句</span>{isAnyInferenceBusy ? <button className="button button-danger" onClick={() => void cancel()}><Square size={14} fill="currentColor" />停止任务</button> : <><button className="button button-primary" onClick={() => void generate()} disabled={useLrcLyrics && !lrcLines.length}><WandSparkles size={16} />生成并拼接</button><button className="text-button" onClick={() => void generate(true)} disabled={useLrcLyrics && !lrcLines.length}>全部重新生成</button></>}</div>
               </section>
-
-              {activeJob && !isBusy && activeJob.kind === 'midi_generate_song' && activeJob.status === 'failed' && <div className="alert alert-error"><X size={16} /><span>{activeJob.error || activeJob.label}</span></div>}
-              {project.last_generation && <section className="panel midi-final-panel"><div className="final-icon"><Check size={18} /></div><div className="final-title"><span className="micro-label">MIDI MASTER · {project.last_generation.steps} STEPS</span><b>整曲已完成</b><small>{project.last_generation.changed_lines} 个有音符片段 · WAV / 44.1 kHz</small></div><audio className="midi-audio-player" controls preload="metadata" src={`/api/projects/${project.id}/assets/final?v=${project.last_generation.created_at}`} /><a className="button button-download" href={`/api/projects/${project.id}/assets/final`} download><Download size={15} />下载 WAV</a></section>}
-            </div>
-
-            <aside className="midi-side-column">
-              <div className="panel midi-voice-card"><div className="step-chip"><Mic2 size={12} /> SAME SINGER</div><h3>声线始终一致</h3><p>当前工程的所有 MIDI 片段共用这份参考音频与参考歌词。切换歌手后，旧成品会失效。</p><div className="midi-voice-name"><span><Mic2 size={15} /></span><b>{project.singer_profile?.name || '模型默认参考音色'}</b></div><button className="button button-quiet" onClick={onOpenSingerManager}>管理歌手资料</button></div>
-              <div className="panel midi-tip-card"><Sparkles size={15} /><div><b>填词提示</b><span>{useLrcLyrics ? 'LRC 只决定歌词顺序和分句；时间戳忽略。每句按有效字/词数量占比分配连续 MIDI 音符，先试听旋律和重唱。' : '每段可以放一两句。过长时请拆分文本段落；模型会自行对齐音符，不需要逐音符输入拼音。'}</span></div></div>
-            </aside>
-          </section>
+              {ready && project.last_generation && <section className="panel midi-final-panel">
+                <div className="final-icon"><Mic2 size={18} /></div>
+                <div className="final-title"><span className="micro-label">MIDI VOCAL</span><b>基础人声</b><small>{project.last_generation.changed_lines} 个乐句</small></div>
+                <AudioPlayer variant="master" label="MIDI 基础人声" durationHint={project.duration} src={`/api/projects/${project.id}/assets/midi-vocals?v=${project.last_generation.created_at}`} />
+                <a className="button button-quiet" href={`/api/projects/${project.id}/assets/midi-vocals`} download><Download size={15} />下载人声</a>
+              </section>}
+          </div>}
+          {['convert', 'mix'].includes(flow.stage) && !ready && <RenderRequired flow={flow} legacy={project.legacy_voice} />}
+          <div className="studio-stage" hidden={flow.stage !== 'convert'}>
+              <VoiceConversionPanel sourceReady={ready} phraseCount={project.phrase_count} key={project.id} projectId={project.id} conversion={project.voice_conversion} busy={isAnyInferenceBusy} refreshToken={voiceRefresh} onManage={onOpenVoiceManager} onJob={(id) => { setActiveJob({ id, project_id: project.id, parent_id: null, kind: 'voice_conversion', status: 'queued', progress: 0, label: '等待人声转换', error: null, result: null, created_at: new Date().toISOString(), updated_at: new Date().toISOString() }); connectJob(id, project.id); }} />
+          </div>
+          {flow.stage === 'mix' && <div className="studio-stage">
+              {ready && <section className="panel voice-conversion-panel midi-mix-panel"><div className="voice-conversion-heading"><div><div className="step-chip">04 · MASTER</div><h2>混音导出</h2><p>上传伴奏后可与人声混合，伴奏从文件起点对齐。</p></div></div>
+                <MixSource flow={flow} voice={project.voice_conversion?.voice_name} base="MIDI 基础人声" disabled={isAnyInferenceBusy} />
+                <div className="voice-conversion-controls"><input ref={backingInput} hidden type="file" accept=".wav,.mp3,.flac,.ogg" onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void changeBacking(file); }} /><button className="button button-quiet" disabled={isAnyInferenceBusy} onClick={() => backingInput.current?.click()}><Upload size={14} />{project.midi_accompaniment?.name || '上传伴奏'}</button>{project.midi_accompaniment && <button className="button button-quiet" disabled={isAnyInferenceBusy} onClick={() => void changeBacking(undefined, true)}>移除伴奏</button>}<label>伴奏音量（%）<input type="number" min={0} max={200} value={mixVolume} disabled={isAnyInferenceBusy} onChange={(event) => setMixVolume(Math.max(0, Math.min(200, Number(event.target.value) || 0)))} /></label>
+                  <button className="button button-primary" disabled={isAnyInferenceBusy} onClick={() => void mixMidi(flow.converted).catch(() => undefined)}>合成成品</button>
+                </div>
+              </section>}
+                {(project.mixed || project.legacy_voice) && project.last_generation && <section className="panel midi-final-panel"><div className="final-icon"><Check size={18} /></div><div className="final-title"><span className="micro-label">MIDI MASTER · {project.last_generation.steps} STEPS</span><b>{project.legacy_voice ? '历史成品' : project.last_generation.voice_converted ? '换声版成品' : '基础音色成品'}</b><small>{project.last_generation.changed_lines} 个有音符片段 · WAV / 44.1 kHz</small></div><AudioPlayer variant="master" label="MIDI 成品" durationHint={project.duration} src={`/api/projects/${project.id}/assets/final?v=${project.last_generation.created_at}`} /><a className="button button-download" href={`/api/projects/${project.id}/assets/final`} download><Download size={15} />下载 WAV</a></section>}
+          </div>}
+          <FlowNext flow={flow} ready={ready} base="基础人声" voice={project.voice_conversion?.voice_name} onLeaveEdit={audition.stop} />
         </>
       )}
       <footer className="page-footer"><span>SONG OF THESEUS <i>·</i> MIDI LYRIC MODE</span><span>PROCESSING RUNS LOCALLY <span className="footer-pulse" /></span></footer>

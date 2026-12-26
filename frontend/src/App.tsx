@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AudioLines, Check, ChevronDown, ChevronRight, Clock3, Cpu,
-  Download, FileAudio, FileMusic, FileText, Headphones, LoaderCircle, Music2, Pause, Play, Plus,
-  Copy, FolderOpen, Home, Mic2, Pencil, Radio, RefreshCw, Sparkles, Square, Trash2, Upload, Volume2, VolumeX, WandSparkles, X,
+  Download, FileAudio, FileMusic, FileText, Headphones, LoaderCircle, Music2, Play, Plus,
+  Copy, FolderOpen, Home, Mic2, Pencil, Radio, RefreshCw, Sparkles, Square, Trash2, Upload, Volume2, WandSparkles, X,
   Settings2,
 } from 'lucide-react';
 import { api, uploadProject, watchJob } from './api';
-import type { Health, Job, Project, SetupModels, SetupModel, SingerProfile, WorkspaceSummary } from './types';
+import type { Health, Job, Project, SetupModels, SetupModel, WorkspaceSummary } from './types';
+import { FlowGuide, FlowNext, MixSource, RenderRequired, StudioFlow, useStudioFlow } from './StudioFlow';
 import MidiStudio from './MidiStudio';
+import AudioPlayer from './AudioPlayer';
+import VoiceConversionPanel, { VoiceModelManager } from './VoiceConversionPanel';
+import VoiceStudio from './VoiceStudio';
 
 const LOCAL_PROJECT_KEY = 'yingstudio:last-project';
-const LOCAL_SINGER_KEY = 'yingstudio:last-singer';
 const SETUP_DISMISSED_KEY = 'yingstudio:model-setup-dismissed';
 const TERMINAL = ['succeeded', 'failed', 'canceled'];
 const lyricsDraftKey = (id: string) => `yingstudio:lyrics:${id}`;
@@ -92,6 +95,7 @@ type WorkspaceHomeProps = {
   onRefresh: () => void;
   onNewRewrite: () => void;
   onNewMidi: () => void;
+  onNewVoice: () => void;
   onOpen: (workspace: WorkspaceSummary) => void;
   onRename: (workspace: WorkspaceSummary) => void;
   onDuplicate: (workspace: WorkspaceSummary) => void;
@@ -99,7 +103,7 @@ type WorkspaceHomeProps = {
   onDelete: (workspace: WorkspaceSummary) => void;
 };
 
-function WorkspaceHome({ workspaces, loading, error, onRefresh, onNewRewrite, onNewMidi, onOpen, onRename, onDuplicate, duplicatingId, onDelete }: WorkspaceHomeProps) {
+function WorkspaceHome({ workspaces, loading, error, onRefresh, onNewRewrite, onNewMidi, onNewVoice, onOpen, onRename, onDuplicate, duplicatingId, onDelete }: WorkspaceHomeProps) {
   return (
     <div className="workspace-home">
       <section className="workspace-home-hero">
@@ -111,6 +115,7 @@ function WorkspaceHome({ workspaces, loading, error, onRefresh, onNewRewrite, on
         <div className="workspace-home-actions">
           <button className="button button-primary" onClick={onNewRewrite}><Plus size={15} />新建逐句改唱</button>
           <button className="button button-quiet" onClick={onNewMidi}><FileMusic size={15} />新建 MIDI 填词</button>
+          <button className="button button-quiet" onClick={onNewVoice}><Mic2 size={15} />新建人声转换</button>
         </div>
       </section>
 
@@ -123,18 +128,18 @@ function WorkspaceHome({ workspaces, loading, error, onRefresh, onNewRewrite, on
         {loading ? (
           <div className="workspace-empty"><LoaderCircle size={18} className="spin" />正在读取本机工作区…</div>
         ) : workspaces.length === 0 ? (
-          <div className="workspace-empty"><FolderOpen size={20} /><span>这里还没有历史工程。新建一个逐句改唱或 MIDI 工作区开始创作。</span></div>
+          <div className="workspace-empty"><FolderOpen size={20} /><span>这里还没有历史工程。新建工作区开始创作。</span></div>
         ) : (
           <div className="workspace-list">
             {workspaces.map((item) => (
               <article className="workspace-card" key={item.id}>
                 <span className={`workspace-card-icon ${item.workflow_type}`}>
-                  {item.workflow_type === 'midi' ? <FileMusic size={18} /> : <Music2 size={18} />}
+                  {item.workflow_type === 'midi' ? <FileMusic size={18} /> : item.workflow_type === 'voice' ? <Mic2 size={18} /> : <Music2 size={18} />}
                 </span>
                 <span className="workspace-card-main">
                   <span className="workspace-card-title"><b>{item.title}</b><i className={item.status === 'failed' ? 'failed' : item.status === 'preparing' ? 'preparing' : ''}>{workspaceState(item.status)}</i></span>
                   <span className="workspace-card-meta">
-                    <span>{item.workflow_type === 'midi' ? 'MIDI 填词' : '逐句改唱'}</span><span>·</span>
+                    <span>{item.workflow_type === 'midi' ? 'MIDI 填词' : item.workflow_type === 'voice' ? '人声转换' : '逐句改唱'}</span><span>·</span>
                     <span>{formatClock(item.duration)}</span><span>·</span>
                     <span>{item.line_count} 句</span>
                     {item.singer_name && <><span>·</span><span>歌手 {item.singer_name}</span></>}
@@ -159,11 +164,12 @@ function WorkspaceHome({ workspaces, loading, error, onRefresh, onNewRewrite, on
 function App() {
   const initialParams = new URLSearchParams(window.location.search);
   const initialProjectId = initialParams.get('project')?.trim() || '';
-  const initialWorkspace = initialParams.get('type') === 'midi' ? 'midi' : 'rewrite';
-  const [workspace, setWorkspace] = useState<'rewrite' | 'midi'>(initialWorkspace);
+  const initialType = initialParams.get('type');
+  const initialWorkspace = initialType === 'midi' || initialType === 'voice' ? initialType : 'rewrite';
+  const [workspace, setWorkspace] = useState<'rewrite' | 'midi' | 'voice'>(initialWorkspace);
   const [showHome, setShowHome] = useState(!initialProjectId);
   const [initialMidiProjectId, setInitialMidiProjectId] = useState<string | null>(initialWorkspace === 'midi' && initialProjectId ? initialProjectId : null);
-  const [midiProjectRefreshToken, setMidiProjectRefreshToken] = useState(0);
+  const [initialVoiceProjectId, setInitialVoiceProjectId] = useState<string | null>(initialWorkspace === 'voice' && initialProjectId ? initialProjectId : null);
   const [health, setHealth] = useState<Health | null>(null);
   const [setupModels, setSetupModels] = useState<SetupModels | null>(null);
   const [showSettings, setShowSettings] = useState(false);
@@ -171,6 +177,7 @@ function App() {
   const [setupActionId, setSetupActionId] = useState('');
   const [setupUploadProgress, setSetupUploadProgress] = useState<Record<string, number>>({});
   const [project, setProject] = useState<Project | null>(null);
+  const flow = useStudioFlow(project);
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [workspacesLoading, setWorkspacesLoading] = useState(true);
   const [workspacesError, setWorkspacesError] = useState('');
@@ -179,28 +186,27 @@ function App() {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [steps, setSteps] = useState(32);
   const [pitchShift, setPitchShift] = useState(0);
+  const [reusable, setReusable] = useState<Set<number> | null>(null);
   const [accompanimentVolumePercent, setAccompanimentVolumePercent] = useState(100);
+  const [useFullSongAccompaniment, setUseFullSongAccompaniment] = useState(false);
   const [normalizeVocals, setNormalizeVocals] = useState(true);
   const [targetVocalLufs, setTargetVocalLufs] = useState(-18);
   const [denoiseStrength, setDenoiseStrength] = useState(0);
-  const [remixBusy, setRemixBusy] = useState(false);
   const [vocalMixBusy, setVocalMixBusy] = useState(false);
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [lrcFile, setLrcFile] = useState<File | null>(null);
   const [lrcText, setLrcText] = useState('');
   const [autoTranscribe, setAutoTranscribe] = useState(true);
-  const [singers, setSingers] = useState<SingerProfile[]>([]);
-  const [selectedSingerId, setSelectedSingerId] = useState(() => localStorage.getItem(LOCAL_SINGER_KEY) || '');
-  const [showSingerManager, setShowSingerManager] = useState(false);
-  const [editingSingerId, setEditingSingerId] = useState<string | null>(null);
-  const [singerName, setSingerName] = useState('');
-  const [singerReferenceText, setSingerReferenceText] = useState('');
-  const [singerAudioFile, setSingerAudioFile] = useState<File | null>(null);
-  const [singerSaving, setSingerSaving] = useState(false);
-  const [singerError, setSingerError] = useState('');
-  const [projectSingerSaving, setProjectSingerSaving] = useState(false);
+  const [showVoiceManager, setShowVoiceManager] = useState(false);
+  const [voiceRefresh, setVoiceRefresh] = useState(0);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
-  const [comparison, setComparison] = useState<{ index: number; mode: 'original' | 'generated'; src: string; autoPlay?: boolean } | null>(null);
+  const [audition, setComparison] = useState<{ index: number; mode: 'original' | 'generated'; src: string; autoPlay?: boolean } | null>(null);
+  const comparison = audition?.index === selectedIndex ? audition : null;
+  useEffect(() => {
+    if (flow.stage !== 'edit' || audition?.index !== selectedIndex) {
+      setComparison(current => current?.autoPlay ? { ...current, autoPlay: false } : current);
+    }
+  }, [flow.stage, selectedIndex, audition]);
   const [previewJobs, setPreviewJobs] = useState<Record<number, Job>>({});
   const [timingDrafts, setTimingDrafts] = useState<Record<string, string>>({});
   const [timingSaving, setTimingSaving] = useState(false);
@@ -218,7 +224,6 @@ function App() {
   const [collapsed, setCollapsed] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const lrcInput = useRef<HTMLInputElement>(null);
-  const singerAudioInput = useRef<HTMLInputElement>(null);
   const eventSources = useRef(new Map<string, EventSource>());
   const latestLyricsDraftRef = useRef<LyricsDraftSnapshot | null>(null);
   const lyricsSaveWorkerRef = useRef<Promise<void> | null>(null);
@@ -411,19 +416,10 @@ function App() {
     }).catch(() => undefined);
     void refreshWorkspaces();
     const workspaceTimer = window.setInterval(() => void refreshWorkspaces(), 15000);
-    api.singers().then((profiles) => {
-      if (!live) return;
-      setSingers(profiles);
-      const savedSinger = localStorage.getItem(LOCAL_SINGER_KEY);
-      if (savedSinger && !profiles.some((profile) => profile.id === savedSinger)) {
-        localStorage.removeItem(LOCAL_SINGER_KEY);
-        setSelectedSingerId('');
-      }
-    }).catch(() => undefined);
     const timer = window.setInterval(refresh, 5000);
     const requestedProject = new URLSearchParams(window.location.search).get('project')?.trim();
     const requestedType = new URLSearchParams(window.location.search).get('type');
-    if (requestedProject && requestedType !== 'midi') {
+    if (requestedProject && requestedType !== 'midi' && requestedType !== 'voice') {
       setShowHome(false);
       localStorage.setItem(LOCAL_PROJECT_KEY, requestedProject);
       api.project(requestedProject).then((saved) => {
@@ -481,6 +477,9 @@ function App() {
     } else if (requestedProject && requestedType === 'midi') {
       setShowHome(false);
       setWorkspace('midi');
+    } else if (requestedProject && requestedType === 'voice') {
+      setShowHome(false);
+      setWorkspace('voice');
     }
     return () => {
       live = false;
@@ -548,7 +547,7 @@ function App() {
         savedLyricsSignaturesRef.current.set(snapshot.projectId, snapshot.signature);
         if (result.final_invalidated) {
           setProject((current) => current?.id === snapshot.projectId
-            ? { ...current, last_generation: null, vocal_draft: null, latest_previews: {} }
+            ? { ...current, last_generation: null, vocal_draft: null, voice_conversion: null, latest_previews: {} }
             : current);
         }
         if (latestLyricsDraftRef.current?.signature === snapshot.signature) {
@@ -619,18 +618,19 @@ function App() {
 
   useEffect(() => {
     if (!project) return;
+    const settings = project.render_settings;
+    setSteps(settings?.steps ?? 32);
+    setPitchShift(settings?.pitch_shift ?? 0);
     setAccompanimentVolumePercent(
-      project.last_generation?.accompaniment_volume_percent
-      ?? project.vocal_draft?.suggested_accompaniment_volume_percent
+      settings?.accompaniment_volume_percent
+      ?? settings?.suggested_accompaniment_volume_percent
       ?? 100,
     );
-  }, [project?.id, project?.vocal_draft?.run_id]);
-
-  useEffect(() => {
-    setNormalizeVocals(project?.vocal_draft?.normalize_vocals ?? true);
-    setTargetVocalLufs(project?.vocal_draft?.target_lufs ?? -18);
-    setDenoiseStrength(project?.vocal_draft?.denoise_strength ?? 0);
-  }, [project?.id, project?.vocal_draft?.created_at]);
+    setUseFullSongAccompaniment(settings?.use_full_song_accompaniment ?? false);
+    setNormalizeVocals(settings?.normalize_vocals ?? true);
+    setTargetVocalLufs(settings?.target_lufs ?? -18);
+    setDenoiseStrength(settings?.denoise_strength ?? 0);
+  }, [project?.id]);
 
   useEffect(() => {
     const saveOnPageHide = () => {
@@ -643,6 +643,7 @@ function App() {
   }, []);
 
   const changedCount = project?.segments.filter((line) => line.original.trim() !== line.edited.trim()).length ?? 0;
+  const renderCount = project?.segments.filter((line) => line.edited.trim()).length ?? 0;
   const exportOriginalLyrics = () => {
     if (!project || project.segments.length === 0) return;
     const lrc = project.segments
@@ -661,8 +662,23 @@ function App() {
   const selectedLine = project?.segments[selectedIndex];
   const generationBusy = activeJob?.kind === 'generate_song' && (activeJob.status === 'queued' || activeJob.status === 'running');
   const vocalPostprocessBusy = activeJob?.kind === 'postprocess_vocals' && (activeJob.status === 'queued' || activeJob.status === 'running');
+  const voiceConversionBusy = activeJob?.kind === 'voice_conversion' && (activeJob.status === 'queued' || activeJob.status === 'running');
   const previewBusy = Object.values(previewJobs).some((job) => job.status === 'queued' || job.status === 'running');
-  const timingLocked = timingSaving || project?.status !== 'ready' || generationBusy || vocalPostprocessBusy || vocalMixBusy || remixBusy || previewBusy;
+  const timingLocked = timingSaving || project?.status !== 'ready' || generationBusy || vocalPostprocessBusy || voiceConversionBusy || vocalMixBusy || previewBusy;
+  const renderLocked = timingLocked || lineMutationSaving || draftSaveStatus === 'error';
+  const pendingCount = reusable ? Math.max(0, renderCount - reusable.size) : null;
+
+  useEffect(() => {
+    setReusable(null);
+    if (!project || project.status !== 'ready' || draftSaveStatus !== 'saved' || generationBusy || previewBusy || timingSaving) return;
+    let live = true;
+    const timer = window.setTimeout(() => {
+      void api.renderPlan(project.id, steps, pitchShift)
+        .then(({ reusable }) => { if (live) setReusable(new Set(reusable)); })
+        .catch(() => { if (live) setReusable(null); });
+    }, 180);
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [project?.id, project?.status, project?.segments, steps, pitchShift, draftSaveStatus, generationBusy, previewBusy, timingSaving]);
 
   const startNewProject = () => {
     setShowHome(false);
@@ -691,138 +707,20 @@ function App() {
     setToast('');
   };
 
+  const startNewVoiceProject = () => {
+    setShowHome(false);
+    setWorkspace('voice');
+    setInitialVoiceProjectId(null);
+    window.history.replaceState(null, '', '/');
+    setError('');
+    setToast('');
+  };
+
   const goHome = () => {
     setShowHome(true);
     setWorkspace('rewrite');
     window.history.pushState(null, '', '/');
     void refreshWorkspaces();
-  };
-
-  const openSingerManager = () => {
-    setSingerError('');
-    setShowSingerManager(true);
-    void api.singers().then(setSingers).catch((cause) => setSingerError(cause instanceof Error ? cause.message : '无法读取歌手库。'));
-  };
-
-  const resetSingerForm = () => {
-    setEditingSingerId(null);
-    setSingerName('');
-    setSingerReferenceText('');
-    setSingerAudioFile(null);
-    if (singerAudioInput.current) singerAudioInput.current.value = '';
-  };
-
-  const editSinger = (profile: SingerProfile) => {
-    setEditingSingerId(profile.id);
-    setSingerName(profile.name);
-    setSingerReferenceText(profile.reference_text);
-    setSingerAudioFile(null);
-    setSingerError('');
-    if (singerAudioInput.current) singerAudioInput.current.value = '';
-  };
-
-  const saveSinger = async () => {
-    if (!singerName.trim() || !singerReferenceText.trim()) {
-      setSingerError('请填写歌手名称和参考歌词。');
-      return;
-    }
-    if (!editingSingerId && !singerAudioFile) {
-      setSingerError('新建歌手资料时，请上传一段参考人声。');
-      return;
-    }
-    setSingerSaving(true);
-    setSingerError('');
-    try {
-      const saved = editingSingerId
-        ? await api.updateSinger(editingSingerId, singerName, singerReferenceText, singerAudioFile)
-        : await api.createSinger(singerName, singerReferenceText, singerAudioFile!);
-      setSingers((current) => [...current.filter((item) => item.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')));
-      resetSingerForm();
-      setToast(`歌手「${saved.name}」已保存。`);
-      window.setTimeout(() => setToast(''), 4200);
-    } catch (cause) {
-      setSingerError(cause instanceof Error ? cause.message : '歌手资料保存失败。');
-    } finally {
-      setSingerSaving(false);
-    }
-  };
-
-  const chooseSinger = (singerId: string) => {
-    setSelectedSingerId(singerId);
-    if (singerId) localStorage.setItem(LOCAL_SINGER_KEY, singerId);
-    else localStorage.removeItem(LOCAL_SINGER_KEY);
-  };
-
-  const removeSinger = async (profile: SingerProfile) => {
-    const accepted = window.confirm(`删除「${profile.name}」歌手资料？已应用到工程的参考音频副本不会受影响。`);
-    if (!accepted) return;
-    try {
-      await api.deleteSinger(profile.id);
-      setSingers((current) => current.filter((item) => item.id !== profile.id));
-      if (selectedSingerId === profile.id) chooseSinger('');
-      if (editingSingerId === profile.id) resetSingerForm();
-      setToast(`已删除歌手资料「${profile.name}」。`);
-      window.setTimeout(() => setToast(''), 4200);
-    } catch (cause) {
-      setSingerError(cause instanceof Error ? cause.message : '删除失败。');
-    }
-  };
-
-  const applyProjectSinger = async (singerId: string) => {
-    if (!project || projectSingerSaving) return;
-    setProjectSingerSaving(true);
-    setError('');
-    try {
-      const result = await api.setProjectSinger(project.id, singerId || null);
-      chooseSinger(singerId);
-      setProject((current) => current ? {
-        ...current,
-        singer_profile: result.singer_profile ?? null,
-        latest_previews: result.invalidated_previews ? {} : current.latest_previews,
-        last_generation: result.final_invalidated ? null : current.last_generation,
-        vocal_draft: result.final_invalidated ? null : current.vocal_draft,
-      } : current);
-      if (result.invalidated_previews) {
-        setPreviewJobs({});
-        setComparison(null);
-      }
-      setToast(singerId ? `已将「${result.singer_profile?.name || '所选歌手'}」设为本工程歌手。` : '本工程已恢复使用原曲歌手。');
-      window.setTimeout(() => setToast(''), 4200);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '切换歌手失败。');
-    } finally {
-      setProjectSingerSaving(false);
-    }
-  };
-
-  const selectSingerFromLibrary = async (profile: SingerProfile) => {
-    if (workspace === 'rewrite' && project) {
-      await applyProjectSinger(profile.id);
-      setShowSingerManager(false);
-      return;
-    }
-    if (workspace === 'midi') {
-      const midiProjectId = localStorage.getItem('yingstudio:last-midi-project');
-      if (midiProjectId) {
-        setSingerError('');
-        try {
-          await api.setProjectSinger(midiProjectId, profile.id);
-          chooseSinger(profile.id);
-          setMidiProjectRefreshToken((value) => value + 1);
-          setToast(`已将「${profile.name}」设为本 MIDI 工程统一歌手。`);
-          window.setTimeout(() => setToast(''), 4200);
-        } catch (cause) {
-          setSingerError(cause instanceof Error ? cause.message : '无法将歌手应用到 MIDI 工程。');
-          return;
-        }
-      } else {
-        chooseSinger(profile.id);
-      }
-      setShowSingerManager(false);
-      return;
-    }
-    chooseSinger(profile.id);
-    setShowSingerManager(false);
   };
 
   const onUpload = async () => {
@@ -837,7 +735,7 @@ function App() {
     setError('');
     setUploadProgress(0);
     try {
-      const created = await uploadProject(audioFile, lrcFile, lrcText, autoTranscribe, selectedSingerId, setUploadProgress);
+      const created = await uploadProject(audioFile, lrcFile, lrcText, autoTranscribe, setUploadProgress);
       localStorage.setItem(LOCAL_PROJECT_KEY, created.project_id);
       setShowHome(false);
       window.history.replaceState(null, '', `/?project=${encodeURIComponent(created.project_id)}&type=rewrite`);
@@ -894,7 +792,7 @@ function App() {
       return next;
     });
     const nextTime = parseLrcTimestamp(value);
-    if (nextTime === null || nextTime < 0 || nextTime >= project.duration) {
+    if (nextTime === null || nextTime < 0 || nextTime > project.duration) {
       setError('时间格式应为 分:秒.百分秒，例如 01:23.45。');
       clearDraft();
       return;
@@ -908,15 +806,9 @@ function App() {
     const starts = project.segments.map((line) => line.start);
     const ends = project.segments.map((line) => line.end);
     if (edge === 'start') {
-      const shift = nextTime - starts[index];
       starts[index] = nextTime;
-      ends[index] = Math.max(nextTime + 0.3, ends[index] + shift);
-      // Keep the edited phrase duration when its start moves, while moving
-      // shared neighbor boundaries out of the way instead of rejecting it.
+      // Editing an onset should not shift the next phrase's onset as well.
       if (index > 0 && ends[index - 1] > nextTime) ends[index - 1] = nextTime;
-      if (index + 1 < starts.length && starts[index + 1] < ends[index]) {
-        starts[index + 1] = ends[index];
-      }
     } else {
       ends[index] = nextTime;
       if (index + 1 < starts.length && starts[index + 1] < nextTime) {
@@ -944,6 +836,7 @@ function App() {
     setError('');
     setTimingSaving(true);
     try {
+      await saveLyricsQueue();
       const saved = await api.updateTimings(id, starts, ends);
       setProject((current) => {
         if (!current || current.id !== id) return current;
@@ -960,14 +853,15 @@ function App() {
           latest_previews: latestPreviews,
           last_generation: saved.final_invalidated ? null : current.last_generation,
           vocal_draft: saved.final_invalidated ? null : current.vocal_draft,
+          voice_conversion: saved.final_invalidated ? null : current.voice_conversion,
         };
       });
       if (saved.invalidated_preview_indices.includes(selectedIndex)) setComparison(null);
-      const adjustedNeighbor = saved.invalidated_preview_indices.some((lineIndex) => lineIndex !== index);
+      const adjustedNeighbor = saved.changed_indices?.some((lineIndex) => lineIndex !== index);
       const timingMessage = adjustedNeighbor
         ? '时间已保存，并自动调整了相邻句边界。'
-        : '句子起止时间已保存；原曲间奏会保留。';
-      setToast(saved.final_invalidated ? `${timingMessage}旧试听和整曲已标记为过期。` : timingMessage);
+        : '句子起止时间已保存。';
+      setToast(saved.final_invalidated ? `${timingMessage}重新拼接时只补唱受影响的句子。` : timingMessage);
       window.setTimeout(() => setToast(''), 4200);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '时间戳保存失败。');
@@ -987,6 +881,7 @@ function App() {
     setError('');
     setLineMutationSaving(true);
     try {
+      await saveLyricsQueue();
       const segmentKey = (line: Project['segments'][number]) => `${line.start.toFixed(3)}:${line.end.toFixed(3)}`;
       const nextIndexByKey = new Map(lines.map((line, index) => [segmentKey(line), index]));
       const oldIndexByKey = new Map(project.segments.map((line, index) => [segmentKey(line), index]));
@@ -1009,6 +904,7 @@ function App() {
         latest_previews: {},
         last_generation: null,
         vocal_draft: null,
+        voice_conversion: null,
       } : current);
       setTimingDrafts({});
       setPreviewJobs({});
@@ -1016,7 +912,7 @@ function App() {
       setActiveJob(null);
       setSelectedIndex(saved.segments.length ? Math.max(0, Math.min(selectedAfterSave, saved.segments.length - 1)) : 0);
       setShowAddLine(false);
-      setToast(saved.final_invalidated ? `${message}旧试听和整曲已标记为过期。` : message);
+      setToast(saved.final_invalidated ? `${message}重新拼接时会复用未变的唱句。` : message);
       window.setTimeout(() => setToast(''), 4200);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '歌词行保存失败。');
@@ -1111,8 +1007,8 @@ function App() {
     }
   };
 
-  const startGeneration = async () => {
-    if (!project) return;
+  const startGeneration = async (forceRegenerate = false) => {
+    if (!project || renderLocked) return;
     setError('');
     try {
       await saveLyricsQueue();
@@ -1129,34 +1025,18 @@ function App() {
         normalizeVocals,
         targetVocalLufs,
         denoiseStrength,
+        forceRegenerate,
       );
       setProject((current) => current?.id === project.id
-        ? { ...current, vocal_draft: null, last_generation: null }
+        ? { ...current, vocal_draft: null, last_generation: null, voice_conversion: null }
         : current);
-      setActiveJob({ id: result.job_id, project_id: project.id, parent_id: null, kind: 'generate_song', status: 'queued', progress: 0, label: `等待 GPU 队列 · 0/${result.changed_lines} 句`, error: null, result: null, line_count: result.changed_lines, lines_done: 0, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
+      const summary = result.changed_lines ? `待重唱 ${result.changed_lines} 句 · 复用 ${result.reused_lines} 句` : `直接拼接 ${result.total_lines} 句`;
+      setActiveJob({ id: result.job_id, project_id: project.id, parent_id: null, kind: 'generate_song', status: 'queued', progress: 0, label: summary, error: null, result: null, line_count: result.changed_lines, lines_done: 0, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
       connectJob(result.job_id, project.id);
-      setToast(`已排入 ${result.changed_lines} 句重唱任务。试听请求会优先调度。`);
+      setToast(summary);
       window.setTimeout(() => setToast(''), 4200);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '整曲任务提交失败。');
-    }
-  };
-
-  const applyAccompanimentVolume = async () => {
-    if (!project || !project.last_generation || remixBusy) return;
-    setError('');
-    setRemixBusy(true);
-    try {
-      const result = await api.remix(project.id, accompanimentVolumePercent);
-      setProject((current) => current?.id === project.id
-        ? { ...current, last_generation: result.last_generation }
-        : current);
-      setToast(`已将伴奏音量设为 ${accompanimentVolumePercent}%，整曲已重新混音。`);
-      window.setTimeout(() => setToast(''), 4200);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '重新混音失败。');
-    } finally {
-      setRemixBusy(false);
     }
   };
 
@@ -1170,9 +1050,6 @@ function App() {
         targetVocalLufs,
         denoiseStrength,
       );
-      setProject((current) => current?.id === project.id
-        ? { ...current, last_generation: null }
-        : current);
       const queued: Job = {
         id: result.job_id,
         project_id: project.id,
@@ -1193,12 +1070,12 @@ function App() {
     }
   };
 
-  const mixVocalDraft = async () => {
-    if (!project?.vocal_draft || vocalMixBusy || generationBusy || vocalPostprocessBusy) return;
+  const mixVocalDraft = async (useConverted = false) => {
+    if (!project || (!project.vocal_draft && !(useConverted && project.voice_conversion)) || vocalMixBusy || generationBusy || vocalPostprocessBusy) return;
     setError('');
     setVocalMixBusy(true);
     try {
-      const result = await api.mixVocalDraft(project.id, accompanimentVolumePercent);
+      const result = await api.mixVocalDraft(project.id, accompanimentVolumePercent, useConverted, useFullSongAccompaniment);
       setProject((current) => current?.id === project.id
         ? { ...current, last_generation: result.last_generation }
         : current);
@@ -1209,6 +1086,12 @@ function App() {
     } finally {
       setVocalMixBusy(false);
     }
+  };
+
+  const connectVoiceJob = (jobId: string) => {
+    if (!project) return;
+    setActiveJob({ id: jobId, project_id: project.id, parent_id: null, kind: 'voice_conversion', status: 'queued', progress: 0, label: '等待人声转换', error: null, result: null, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
+    connectJob(jobId, project.id);
   };
 
   const retryLyricsSave = () => {
@@ -1244,12 +1127,16 @@ function App() {
 
   const previewJob = selectedIndex in previewJobs ? previewJobs[selectedIndex] : undefined;
   const hasGeneratedSong = Boolean(project?.last_generation);
-  const hasVocalDraft = Boolean(project?.vocal_draft);
-  const vocalPostprocessSettingsChanged = Boolean(project?.vocal_draft && (
-    project.vocal_draft.normalize_vocals !== normalizeVocals
+  const hasVocalDraft = Boolean(project?.vocal_draft && !project.legacy_voice);
+  const needsVocalRebuild = hasVocalDraft && !project?.vocal_draft?.generated_only;
+  const vocalPostprocessSettingsChanged = Boolean(project?.vocal_draft && !project.legacy_voice && (
+    needsVocalRebuild
+    || project.vocal_draft.normalize_vocals !== normalizeVocals
     || (normalizeVocals && project.vocal_draft.target_lufs !== targetVocalLufs)
     || project.vocal_draft.denoise_strength !== denoiseStrength
   ));
+  const canContinue = !project?.legacy_voice && !vocalPostprocessSettingsChanged &&
+    (hasVocalDraft || project?.segments.length === 0);
 
   return (
     <div className="studio-shell">
@@ -1265,7 +1152,8 @@ function App() {
           <button className={`nav-item ${showHome ? 'nav-active' : ''}`} onClick={goHome}><Home size={17} /><span>工作区首页</span>{showHome && <span className="nav-dot" />}</button>
           <button className={`nav-item ${!showHome && workspace === 'rewrite' ? 'nav-active' : ''}`} onClick={() => { setWorkspace('rewrite'); setShowHome(false); }}><Music2 size={17} /><span>逐句改唱</span>{!showHome && workspace === 'rewrite' && <span className="nav-dot" />}</button>
           <button className={`nav-item ${!showHome && workspace === 'midi' ? 'nav-active' : ''}`} onClick={() => { setWorkspace('midi'); setShowHome(false); }}><FileMusic size={17} /><span>MIDI 填词</span>{!showHome && workspace === 'midi' && <span className="nav-dot" />}</button>
-          <button className="nav-item" onClick={openSingerManager}><Mic2 size={17} /><span>歌手管理</span><span className="nav-count">{singers.length}</span></button>
+          <button className={`nav-item ${!showHome && workspace === 'voice' ? 'nav-active' : ''}`} onClick={() => { setWorkspace('voice'); setShowHome(false); }}><Mic2 size={17} /><span>人声转换</span>{!showHome && workspace === 'voice' && <span className="nav-dot" />}</button>
+            <button className="nav-item" onClick={() => setShowVoiceManager(true)}><Mic2 size={17} /><span>换声歌手库</span></button>
 
           <div className="rail-section-label rail-gap">本地引擎</div>
           <div className="gpu-card">
@@ -1281,25 +1169,25 @@ function App() {
             <div className="rail-version"><span className="version-wave"><AudioLines size={14} /></span><div><b>Song of Theseus</b><small>LOCAL SINGING WORKSTATION</small></div></div>
           </div>
         </>}
-        {collapsed && <div className="collapsed-nav"><button className={`nav-item ${showHome ? 'nav-active' : ''}`} aria-label="工作区首页" onClick={goHome}><Home size={18} /></button><button className={`nav-item ${!showHome && workspace === 'rewrite' ? 'nav-active' : ''}`} aria-label="逐句改唱" onClick={() => { setWorkspace('rewrite'); setShowHome(false); }}><Music2 size={18} /></button><button className={`nav-item ${!showHome && workspace === 'midi' ? 'nav-active' : ''}`} aria-label="MIDI 填词" onClick={() => { setWorkspace('midi'); setShowHome(false); }}><FileMusic size={18} /></button><button className="nav-item" aria-label="歌手管理" onClick={openSingerManager}><Mic2 size={18} /></button><button className="nav-item" aria-label="设置与模型" onClick={openSettings}><Settings2 size={18} />{setupModels && !setupModels.ready && <i />}</button></div>}
+        {collapsed && <div className="collapsed-nav"><button className={`nav-item ${showHome ? 'nav-active' : ''}`} aria-label="工作区首页" onClick={goHome}><Home size={18} /></button><button className={`nav-item ${!showHome && workspace === 'rewrite' ? 'nav-active' : ''}`} aria-label="逐句改唱" onClick={() => { setWorkspace('rewrite'); setShowHome(false); }}><Music2 size={18} /></button><button className={`nav-item ${!showHome && workspace === 'midi' ? 'nav-active' : ''}`} aria-label="MIDI 填词" onClick={() => { setWorkspace('midi'); setShowHome(false); }}><FileMusic size={18} /></button><button className={`nav-item ${!showHome && workspace === 'voice' ? 'nav-active' : ''}`} aria-label="人声转换" onClick={() => { setWorkspace('voice'); setShowHome(false); }}><Mic2 size={18} /></button><button className="nav-item" aria-label="换声歌手库" onClick={() => setShowVoiceManager(true)}><Mic2 size={18} /></button><button className="nav-item" aria-label="设置与模型" onClick={openSettings}><Settings2 size={18} />{setupModels && !setupModels.ready && <i />}</button></div>}
       </aside>
 
       <main className="main-area">
         <header className="topbar">
-          <div className="topbar-leading"><button className="home-shortcut" onClick={goHome} aria-label="返回工作区首页"><Home size={14} /></button><div className="breadcrumb"><span>SONG OF THESEUS</span><ChevronRight size={13} /><b>{showHome ? '工作区中心' : workspace === 'midi' ? 'MIDI 填词' : '逐句改唱'}</b></div></div>
+          <div className="topbar-leading"><button className="home-shortcut" onClick={goHome} aria-label="返回工作区首页"><Home size={14} /></button><div className="breadcrumb"><span>SONG OF THESEUS</span><ChevronRight size={13} /><b>{showHome ? '工作区中心' : workspace === 'midi' ? 'MIDI 填词' : workspace === 'voice' ? '人声转换' : '逐句改唱'}</b></div></div>
           <div className="topbar-right"><span className="local-badge"><span />本地运行 · Powered by Stability AI</span><span className="top-divider" /><span className="build-badge">V1.0 <Sparkles size={12} /></span></div>
         </header>
 
         <div className="content-wrap">
-          {showHome ? <WorkspaceHome workspaces={workspaces} loading={workspacesLoading} error={workspacesError} onRefresh={() => void refreshWorkspaces()} onNewRewrite={startNewProject} onNewMidi={startNewMidiProject} onOpen={openWorkspace} onRename={(item) => void renameWorkspace(item)} onDuplicate={(item) => void duplicateWorkspace(item.id)} duplicatingId={duplicatingWorkspaceId} onDelete={(item) => void deleteWorkspace(item)} /> : workspace === 'midi' ? <MidiStudio singers={singers} selectedSingerId={selectedSingerId} onSingerChange={chooseSinger} onOpenSingerManager={openSingerManager} refreshToken={midiProjectRefreshToken} initialProjectId={initialMidiProjectId} /> : <>
-          <section className="page-hero">
+          {showHome ? <WorkspaceHome workspaces={workspaces} loading={workspacesLoading} error={workspacesError} onRefresh={() => void refreshWorkspaces()} onNewRewrite={startNewProject} onNewMidi={startNewMidiProject} onNewVoice={startNewVoiceProject} onOpen={openWorkspace} onRename={(item) => void renameWorkspace(item)} onDuplicate={(item) => void duplicateWorkspace(item.id)} duplicatingId={duplicatingWorkspaceId} onDelete={(item) => void deleteWorkspace(item)} /> : workspace === 'voice' ? <VoiceStudio initialProjectId={initialVoiceProjectId} voiceRefresh={voiceRefresh} onManage={() => setShowVoiceManager(true)} onCreated={setInitialVoiceProjectId} /> : workspace === 'midi' ? <MidiStudio onOpenVoiceManager={() => setShowVoiceManager(true)} voiceRefresh={voiceRefresh} initialProjectId={initialMidiProjectId} /> : <>
+          {(!project || project.status === 'failed') && <section className="page-hero">
             <div>
               <div className="eyebrow"><span className="eyebrow-line" />SING IT YOUR WAY <span className="eyebrow-mono">/ 逐句重构</span></div>
               <h1>让每一句，<em>重新开口。</em></h1>
-              <p>上传原曲，逐句改写歌词。试听对比之后，再把改唱拼成一首完整的歌。</p>
+              <p>上传原曲校对歌词，用原唱音色重唱。需要不同音色时，再用 So-VITS-SVC 换声。</p>
             </div>
             <div className="hero-art" aria-hidden="true"><div className="hero-ring ring-one" /><div className="hero-ring ring-two" /><div className="hero-core"><AudioLines size={26} /></div><span className="hero-orbit orbit-a" /><span className="hero-orbit orbit-b" /><span className="hero-orbit orbit-c" /></div>
-          </section>
+          </section>}
 
           {error && <div className="alert alert-error"><X size={17} /><span>{error}</span><button onClick={() => setError('')}><X size={15} /></button></div>}
           {toast && <div className="toast"><Check size={16} />{toast}<button onClick={() => setToast('')} aria-label="关闭"><X size={14} /></button></div>}
@@ -1307,8 +1195,7 @@ function App() {
           {!project || project.status === 'failed' ? (
             <section className="upload-grid">
               <div className="panel upload-panel">
-                <div className="panel-heading"><div><div className="step-chip">01 <span>INPUT</span></div><h2>建立你的改唱工作区</h2><p>先加入原曲和对齐歌词，剩下的交给本地引擎。</p></div><span className="panel-index">01 / 03</span></div>
-                <div className="singer-select-row"><div className="singer-select-copy"><span className="singer-select-icon"><Mic2 size={16} /></span><div><b>重唱歌手</b><small>{selectedSingerId ? '此歌手会用于本工程的全部重唱片段' : '默认从原曲提取歌手音色'}</small></div></div><select aria-label="新工程重唱歌手" value={selectedSingerId} onChange={(event) => chooseSinger(event.target.value)}><option value="">沿用原曲歌手</option>{singers.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select><button className="button button-quiet" onClick={openSingerManager}><Pencil size={13} />管理</button></div>
+                <div className="panel-heading"><div><div className="step-chip">SOURCE TRACK</div><h2>建立改唱工作区</h2><p>上传原曲后分离人声与伴奏。歌词可以导入，也可以自动识别。</p></div></div>
                 <div className={`dropzone ${isDragging ? 'dropzone-active' : ''} ${audioFile ? 'dropzone-loaded' : ''}`} onDragOver={(event) => { event.preventDefault(); setIsDragging(true); }} onDragLeave={() => setIsDragging(false)} onDrop={onDrop} onClick={() => fileInput.current?.click()}>
                   <input ref={fileInput} type="file" accept=".wav,.mp3,.flac,.ogg,audio/*" hidden onChange={(event) => setAudioFile(event.target.files?.[0] || null)} />
                   <div className="drop-icon">{audioFile ? <FileAudio size={22} /> : <Upload size={22} />}</div>
@@ -1331,32 +1218,33 @@ function App() {
                 <div className="upload-footer"><div className="privacy-note"><Radio size={14} />所有音频都在这台电脑上处理</div><button className="button button-primary" disabled={uploadProgress !== null} onClick={onUpload}>{uploadProgress !== null ? <><LoaderCircle className="spin" size={16} />上传中 {uploadProgress}%</> : <>创建工作区<ChevronRight size={16} /></>}</button></div>
                 {uploadProgress !== null && <div className="upload-progress"><span style={{ width: `${uploadProgress}%` }} /></div>}
               </div>
-              <div className="panel explainer-panel">
-                <div className="step-chip">FLOW <span>3 STEPS</span></div>
-                <h3>从原曲，到<br /><em>全新的演绎。</em></h3>
-                <div className="flow-list"><div className="flow-step"><span className="flow-number">01</span><span className="flow-connector" /><div><b>拆分音轨</b><small>分离原唱人声与伴奏</small></div><AudioLines size={17} /></div><div className="flow-step"><span className="flow-number">02</span><span className="flow-connector" /><div><b>逐句重唱</b><small>修改歌词，试听新声线</small></div><Headphones size={17} /></div><div className="flow-step"><span className="flow-number">03</span><div><b>后处理与合成</b><small>试听改词人声，再合入伴奏</small></div><Sparkles size={17} /></div></div>
-                <div className="explainer-foot"><span className="tiny-wave">▂ ▄ ▆ ▃ ▇ ▄ ▂ ▅ ▃ ▇ ▄ ▂ ▆ ▃ ▅</span><span>YINGMUSIC · LOCAL INFERENCE</span></div>
-              </div>
+              <FlowGuide />
             </section>
           ) : (
             <>
               {project.status === 'preparing' && <JobBanner job={activeJob} onCancel={cancelGeneration} />}
               <section className="source-strip panel">
                 <div className="source-cover"><div className="cover-orbit" /><AudioLines size={21} /></div>
-                <div className="source-title"><span className="micro-label">SOURCE TRACK <span className="source-live"><i /> READY</span></span><b>原曲与分离人声</b><small>{formatClock(project.duration)} · {project.segments.length} 句歌词 · 44.1 kHz</small><div className="project-singer-picker"><Mic2 size={12} /><select aria-label="当前工程歌手" value={project.singer_profile?.id || ''} onChange={(event) => void applyProjectSinger(event.target.value)} disabled={project.status !== 'ready' || projectSingerSaving || generationBusy || vocalPostprocessBusy || vocalMixBusy || remixBusy || previewBusy}><option value="">原曲歌手</option>{project.singer_profile && !singers.some((item) => item.id === project.singer_profile?.id) && <option value={project.singer_profile.id}>{project.singer_profile.name}（已从歌手库移除）</option>}{singers.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select>{projectSingerSaving && <LoaderCircle size={12} className="spin" />}</div></div>
+                <div className="source-title"><span className="micro-label">SOURCE TRACK <span className="source-live"><i /> {project.status === 'ready' ? 'READY' : 'PREPARING'}</span></span><b>{project.title || '原曲与分离人声'}</b><small>{formatClock(project.duration)} · {project.segments.length} 句歌词 · 原唱音色</small></div>
                 <div className="source-audio source-audio-main"><span>原曲</span><AudioPlayer src={projectAsset(project.id, 'original')} durationHint={project.duration} label="原曲" variant="source" /></div>
                 {project.status === 'ready' && <div className="source-audio source-audio-vocal"><span>原唱人声</span><AudioPlayer src={projectAsset(project.id, 'vocals')} durationHint={project.duration} label="原唱人声" variant="source" /></div>}
-                <button className="button button-quiet reset-button" onClick={() => void duplicateWorkspace(project.id)} disabled={project.status !== 'ready' || generationBusy || vocalPostprocessBusy || vocalMixBusy || remixBusy || previewBusy || projectSingerSaving || lineMutationSaving || timingSaving || duplicatingWorkspaceId === project.id} title="复制当前工程，沿用原曲、时间轴和原唱词"><Copy size={14} />{duplicatingWorkspaceId === project.id ? '复制中' : '复制项目'}</button>
+                <button className="button button-quiet reset-button" onClick={() => void duplicateWorkspace(project.id)} disabled={project.status !== 'ready' || generationBusy || vocalPostprocessBusy || vocalMixBusy || previewBusy || lineMutationSaving || timingSaving || duplicatingWorkspaceId === project.id} title="复制当前工程，沿用原曲、时间轴和原唱词"><Copy size={14} />{duplicatingWorkspaceId === project.id ? '复制中' : '复制项目'}</button>
                 <button className="button button-quiet" onClick={startNewProject}><Plus size={15} />新建</button>
               </section>
 
               {project.status !== 'ready' ? (
                 <section className="panel waiting-panel"><div className="waiting-icon"><LoaderCircle size={22} className="spin" /></div><div><b>正在准备音轨</b><p>{activeJob?.label || '任务已进入本地队列，页面仍可继续浏览。'}</p></div><JobMeter job={activeJob} /></section>
               ) : (
+                <>
+                  <StudioFlow mode="rewrite" flow={flow} count={project.segments.length} ready={canContinue && hasVocalDraft}
+                    voice={project.voice_conversion?.voice_name} mixed={hasGeneratedSong} />
+                  {project.legacy_voice && <div className="studio-notice">此工程曾用外部歌手生成。旧成品仍可下载，重新生成将使用原曲人声。</div>}
+                    {activeJob && activeJob.status !== 'succeeded' && ['generate_song', 'postprocess_vocals', 'voice_conversion'].includes(activeJob.kind) && <JobBanner job={activeJob} onCancel={cancelGeneration} />}
+                  <div className="studio-stage" hidden={flow.stage !== 'edit'}>
                 <section className="edit-layout">
                   <div className="edit-main">
                     <div className="panel timeline-panel">
-                      <div className="timeline-topline"><div><div className="step-chip">02 <span>EDIT & LISTEN</span></div><h2>逐句编辑你的歌词</h2><p>原唱歌词可直接修正识别错误；修改后歌词用于重唱，点击试听做 A/B 对比。</p><p className="timing-note">每句起唱和句尾可分别校准；需要时会自动调整相邻句边界，句间空白保留原曲伴奏。</p>{project.lyrics_source?.startsWith('whisper-') && <p className="transcription-note"><Sparkles size={11} />本机识别的歌词初稿，歌曲可能听错；请逐句校对。</p>}</div><div className="edit-count"><b>{changedCount.toString().padStart(2, '0')}</b><span>句已修改</span></div></div>
+                      <div className="timeline-topline"><div><div className="step-chip">01 <span>EDIT & LISTEN</span></div><h2>逐句校对与改词</h2><p>在「原」行校对原唱，在「新」行填写要唱的内容。</p><p className="timing-note">可分别调整起止时间，重叠时会同步修正相邻边界。</p>{project.lyrics_source?.startsWith('whisper-') && <p className="transcription-note"><Sparkles size={11} />歌词来自本机识别。</p>}</div><div className="edit-count"><b>{changedCount.toString().padStart(2, '0')}</b><span>句已修改</span></div></div>
                       <div className="timeline-tools"><div className="timeline-legend"><span className="legend-original"><i />原始歌词</span><span className="legend-edited"><i />改写歌词</span></div><div className="timeline-tools-right"><div className={`draft-save-status ${draftSaveStatus}`} aria-live="polite" title={draftSaveError || '歌词逐字保存到本机'}>{draftSaveStatus === 'saving' ? <LoaderCircle size={12} className="spin" /> : draftSaveStatus === 'error' ? <X size={12} /> : <Check size={12} />}<span>{draftSaveStatus === 'saving' ? '正在保存' : draftSaveStatus === 'error' ? '保存失败' : '已保存'}</span>{draftSaveStatus === 'error' && <button onClick={retryLyricsSave}>重试</button>}</div><div className="timeline-count">{project.segments.length} LINES <span>·</span> 排序按时间戳</div><button className="button button-quiet export-lrc-button" onClick={exportOriginalLyrics} disabled={project.status !== 'ready' || project.segments.length === 0} title="导出当前原词和起唱时间"><Download size={12} />导出原词 LRC</button><button className="add-line-trigger" onClick={beginAddLine} disabled={timingLocked || lineMutationSaving || project.segments.length >= 1000}><Plus size={13} />添加歌词行</button></div></div>
                       {showAddLine && <form className="add-line-form" onSubmit={(event) => { event.preventDefault(); void addLyricsLine(); }}>
                         <div className="add-line-heading"><b><Plus size={13} />添加一句歌词</b><button type="button" className="icon-button" onClick={() => setShowAddLine(false)} aria-label="取消添加"><X size={14} /></button></div>
@@ -1372,8 +1260,10 @@ function App() {
                           const edited = line.original.trim() !== line.edited.trim();
                           const lineJob = previewJobs[index];
                           const lineBusy = lineJob?.status === 'queued' || lineJob?.status === 'running';
-                          return <div className={`line-row ${selectedIndex === index ? 'line-selected' : ''} ${edited ? 'line-edited' : ''}`} key={`${line.start}-${index}`} onClick={() => setSelectedIndex(index)}>
-                            <div className="line-number">{(index + 1).toString().padStart(2, '0')}</div>
+                          return <div className={`line-row ${selectedIndex === index ? 'line-selected' : ''} ${edited ? 'line-edited' : ''}`} key={`${line.start}-${index}`} onClick={() => setSelectedIndex(index)} onFocus={() => setSelectedIndex(index)}>
+                            <div className="line-number">{(index + 1).toString().padStart(2, '0')}
+                              {reusable && reusable.size > 0 && line.edited.trim() && <small className={reusable.has(index) ? 'take-ready' : 'take-needed'}>{reusable.has(index) ? '复用' : '待唱'}</small>}
+                            </div>
                             <div className="line-time">
                               <input className="line-time-input" type="text" value={timingDrafts[timingDraftKey(project.id, index, 'start')] ?? formatLrcTimestamp(line.start)} onChange={(event) => setTimingDrafts((current) => ({ ...current, [timingDraftKey(project.id, index, 'start')]: event.target.value }))} onBlur={(event) => void commitLineTime(index, 'start', event.currentTarget.value)} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} onClick={(event) => event.stopPropagation()} disabled={timingLocked || lineMutationSaving} title="编辑此句起唱时间；必要时自动调整相邻句边界" aria-label={`第 ${index + 1} 句起唱时间，格式分:秒.百分秒`} />
                               <span>→</span>
@@ -1381,82 +1271,131 @@ function App() {
                             </div>
                             <div className="line-content">
                               <div className="line-original"><span title="原唱识别歌词">原</span><input value={line.original} onChange={(event) => setOriginalLineText(index, event.target.value)} onClick={(event) => event.stopPropagation()} maxLength={500} disabled={timingLocked || lineMutationSaving} aria-label={`第 ${index + 1} 句原唱歌词`} placeholder="修正原唱歌词" title="可直接修改识别到的原唱歌词" /><button className="listen-button" onClick={(event) => { event.stopPropagation(); playOriginal(index); }}><Play size={11} fill="currentColor" />听原唱</button></div>
-                              <div className="line-edit"><span>新</span><input value={line.edited} onChange={(event) => setLineText(index, event.target.value)} onClick={(event) => event.stopPropagation()} disabled={timingLocked || lineMutationSaving} aria-label={`第 ${index + 1} 句修改后歌词`} placeholder="输入新的歌词" /><button className={`listen-button listen-new ${lineBusy ? 'is-busy' : ''}`} disabled={lineBusy || project.status !== 'ready' || timingSaving || lineMutationSaving} title="重新生成这句并在完成后播放" onClick={(event) => { event.stopPropagation(); void requestLinePreview(index); }}>{lineBusy ? <LoaderCircle size={12} className="spin" /> : <Play size={11} fill="currentColor" />}{lineBusy ? '生成中' : '替换试听'}</button></div>
-                              <div className="line-reference" onClick={(event) => event.stopPropagation()}>
-                                <span><Mic2 size={11} />参考</span>
-                                <select
-                                  value={line.voice_reference_index == null ? '' : String(line.voice_reference_index)}
-                                  onChange={(event) => setLineVoiceReference(index, event.target.value === '' ? null : Number(event.target.value))}
-                                  disabled={timingLocked || lineMutationSaving}
-                                  aria-label={`第 ${index + 1} 句的声纹参考`}
-                                  title="选择歌曲中任意一条 LRC 歌词对应的原唱片段作为参考"
-                                >
-                                  <option value="">{project.singer_profile ? `默认：${project.singer_profile.name}` : '默认：本句原唱'}</option>
-                                  {project.segments.map((source, sourceIndex) => source.original.trim() ? (
-                                    <option key={`${source.start}-${sourceIndex}`} value={sourceIndex}>
-                                      {`第 ${sourceIndex + 1} 句 · ${formatLrcTimestamp(source.start)} · ${source.original}`}
-                                    </option>
-                                  ) : null)}
-                                </select>
-                              </div>
+                              <div className="line-edit"><span>新</span><input value={line.edited} onChange={(event) => setLineText(index, event.target.value)} onClick={(event) => event.stopPropagation()} disabled={timingLocked || lineMutationSaving} aria-label={`第 ${index + 1} 句修改后歌词`} placeholder="输入新的歌词" /><button className={`listen-button listen-new ${lineBusy ? 'is-busy' : ''}`} disabled={renderLocked || lineBusy} title="重新生成这句并在完成后播放" onClick={(event) => { event.stopPropagation(); void requestLinePreview(index); }}>{lineBusy ? <LoaderCircle size={12} className="spin" /> : <Play size={11} fill="currentColor" />}{lineBusy ? '生成中' : '替换试听'}</button></div>
                             </div>
                             <div className={`line-state ${edited ? 'state-changed' : ''}`}><span className="line-change-indicator">{edited ? <WandSparkles size={14} /> : <span className="state-dash" />}</span><button className="line-delete-button" onClick={(event) => { event.stopPropagation(); void deleteLyricsLine(index); }} disabled={timingLocked || lineMutationSaving} aria-label={`删除第 ${index + 1} 行歌词`} title="删除歌词行"><Trash2 size={13} /></button></div>
                           </div>;
                         })}
                       </div>
-                      <div className="timeline-footer"><span>已滚动到底部？{project.segments.length} 句均可试听</span><button className="text-button" onClick={() => { if (!project) return; setProject({ ...project, segments: project.segments.map((line) => ({ ...line, edited: line.original })) }); }}><RefreshCw size={13} />恢复全部原词</button></div>
+                      <div className="timeline-footer"><span>共 {project.segments.length} 句 · 原唱音色</span><button className="text-button" disabled={timingLocked || lineMutationSaving} onClick={() => { if (!project) return; setProject({ ...project, segments: project.segments.map((line) => ({ ...line, edited: line.original })) }); }}><RefreshCw size={13} />恢复全部原词</button></div>
                     </div>
-
-                    <section className="panel render-panel">
-                      <div className="render-copy"><div className="step-chip">03 <span>VOCAL PREVIEW</span></div><h2>先生成改词人声</h2><p>先听整轨改词人声版，满意后再合成到伴奏。</p></div>
-                      <div className="render-controls">
-                        <div className="render-control-group"><label htmlFor="step-range"><span>扩散步数</span><b>{steps}<small> / 64</small></b></label><input id="step-range" type="range" min="8" max="64" step="4" value={steps} onChange={(event) => setSteps(Number(event.target.value))} disabled={generationBusy || vocalPostprocessBusy} /><div className="range-captions"><span>更快</span><span>越高越慢，细节计算越多</span><span>更细</span></div></div>
-                        <div className="render-control-group mix-volume-control"><label htmlFor="accompaniment-volume-range"><span>成片伴奏音量</span><span className="mix-volume-value"><input aria-label="成片伴奏音量百分比" type="number" min="0" max="200" step="1" value={accompanimentVolumePercent} onChange={(event) => setAccompanimentVolumePercent(Math.max(0, Math.min(200, Number(event.target.value) || 0)))} disabled={generationBusy || vocalPostprocessBusy || remixBusy || vocalMixBusy} />%</span></label><input id="accompaniment-volume-range" type="range" min="0" max="200" step="1" value={accompanimentVolumePercent} onChange={(event) => setAccompanimentVolumePercent(Number(event.target.value))} disabled={generationBusy || vocalPostprocessBusy || remixBusy || vocalMixBusy} /><div className="range-captions"><span>0%</span><span>100% 原始音量</span><span>200%</span></div>{accompanimentVolumePercent > 100 && <small className="mix-volume-warning">高于 100% 可能导致峰值削波</small>}{hasGeneratedSong && accompanimentVolumePercent !== (project.last_generation?.accompaniment_volume_percent ?? 100) && <button className="button button-quiet mix-apply-button" onClick={() => void applyAccompanimentVolume()} disabled={vocalPostprocessSettingsChanged || remixBusy || vocalMixBusy || generationBusy || vocalPostprocessBusy || timingSaving || draftSaveStatus !== 'saved'}>{remixBusy ? <LoaderCircle size={12} className="spin" /> : <Volume2 size={12} />}{remixBusy ? '重新混音中…' : '应用到当前成片'}</button>}</div>
-                        <div className="render-control-group vocal-postprocess-controls">
-                          <label className="postprocess-check-label" htmlFor="normalize-vocals"><span><input id="normalize-vocals" type="checkbox" checked={normalizeVocals} onChange={(event) => setNormalizeVocals(event.target.checked)} disabled={generationBusy || vocalPostprocessBusy || vocalMixBusy} />统一人声音量</span>{normalizeVocals && <b>{targetVocalLufs} <small>LUFS</small></b>}</label>
-                          {normalizeVocals && <><input id="target-vocal-lufs" type="range" min="-24" max="-12" step="1" value={targetVocalLufs} onChange={(event) => setTargetVocalLufs(Number(event.target.value))} disabled={generationBusy || vocalPostprocessBusy || vocalMixBusy} /><div className="range-captions"><span>更轻 −24</span><span>更响 −12</span></div></>}
-                          <label htmlFor="denoise-strength"><span>降噪强度</span><b>{denoiseStrength === 0 ? '关闭' : `${denoiseStrength}%`}</b></label>
-                          <input id="denoise-strength" type="range" min="0" max="80" step="5" value={denoiseStrength} onChange={(event) => setDenoiseStrength(Number(event.target.value))} disabled={generationBusy || vocalPostprocessBusy || vocalMixBusy} />
-                          <div className="range-captions"><span>关闭</span><span>仅处理新生成句</span><span>增强</span></div>
-                          <small className="postprocess-note">降噪不会改动保留的原唱段落。</small>
-                          {hasVocalDraft && <button className="button button-quiet mix-apply-button" onClick={() => void reprocessVocalDraft()} disabled={!vocalPostprocessSettingsChanged || vocalPostprocessBusy || generationBusy || vocalMixBusy || timingSaving}>{vocalPostprocessBusy ? <LoaderCircle size={12} className="spin" /> : <RefreshCw size={12} />}重新处理人声版</button>}
-                        </div>
-                      </div>
-                      <div className="render-action">{activeJob && ['generate_song', 'postprocess_vocals'].includes(activeJob.kind) && (activeJob.status === 'queued' || activeJob.status === 'running') ? <button className="button button-danger" onClick={cancelGeneration}><Square size={15} fill="currentColor" />停止当前任务</button> : <button className="button button-primary button-render" onClick={() => void startGeneration()} disabled={changedCount === 0 || timingSaving || generationBusy || vocalPostprocessBusy || vocalMixBusy || remixBusy}><WandSparkles size={17} />生成改词人声<span>{changedCount} 句</span></button>}</div>
-                    </section>
-
-                    {activeJob && ['generate_song', 'postprocess_vocals'].includes(activeJob.kind) && <JobBanner job={activeJob} onCancel={cancelGeneration} />}
-                    {project.vocal_draft && <section className="panel vocal-draft-panel">
-                      <div className="vocal-draft-icon"><Mic2 size={17} /></div>
-                      <div className="final-title vocal-draft-title"><span className="micro-label">VOCAL STEM · {project.vocal_draft.changed_lines} 句重唱</span><b>改词人声版，可独立试听</b><small>{project.vocal_draft.normalize_vocals ? `统一音量 ${project.vocal_draft.target_lufs} LUFS` : '未统一人声音量'} · {project.vocal_draft.denoise_strength ? `降噪 ${project.vocal_draft.denoise_strength}%` : '未降噪'}</small></div>
-                      <AudioPlayer src={`${projectAsset(project.id, 'edited-vocals')}?v=${project.vocal_draft.created_at}`} durationHint={project.duration} label="改词人声版" variant="master" />
-                      <a className="button button-quiet vocal-download" href={projectAsset(project.id, 'edited-vocals')} download><Download size={14} />下载人声 WAV</a>
-                      <button className="button button-primary vocal-mix-button" onClick={() => void mixVocalDraft()} disabled={vocalPostprocessSettingsChanged || generationBusy || vocalPostprocessBusy || vocalMixBusy || remixBusy || timingSaving || draftSaveStatus !== 'saved'} title={vocalPostprocessSettingsChanged ? '先重新处理人声版，再合成到伴奏' : '将当前试听的人声版与伴奏合成'}>{vocalMixBusy ? <LoaderCircle size={13} className="spin" /> : <Volume2 size={14} />}{vocalMixBusy ? '正在合成…' : hasGeneratedSong ? '重新合成到伴奏' : '合成到伴奏'}</button>
-                      {vocalPostprocessSettingsChanged && <small className="vocal-draft-settings-note">后处理选项已改动；请先重新处理并试听。</small>}
-                    </section>}
-                    {hasGeneratedSong && <section className="panel final-panel"><div className="final-icon"><Check size={19} /></div><div className="final-title"><span className="micro-label">FINAL MASTER · {project.last_generation?.steps} STEPS</span><b>整曲已完成</b><small>{project.last_generation?.changed_lines} 句重唱{project.last_generation?.pitch_shift ? ` · 旋律 ${project.last_generation.pitch_shift > 0 ? '+' : ''}${project.last_generation.pitch_shift} 半音` : ''} · 伴奏 {project.last_generation?.accompaniment_volume_percent ?? 100}% · WAV / 44.1 kHz</small></div><AudioPlayer src={`${projectAsset(project.id, 'final')}?v=${project.last_generation?.created_at}`} durationHint={project.duration} label="整曲成品" variant="master" /><a className="button button-download" href={projectAsset(project.id, 'final')} download><Download size={16} />下载 WAV</a></section>}
                   </div>
-
                   <aside className="inspector">
                     <div className="panel inspector-panel">
                       <div className="inspector-heading"><div><div className="step-chip">LISTEN BACK</div><h3>对比试听</h3></div><span className="headphone-glow"><Headphones size={19} /></span></div>
                       {selectedLine ? <>
                         <div className="selected-line-card"><span className="micro-label">LINE {(selectedIndex + 1).toString().padStart(2, '0')} · {formatClock(selectedLine.start)}—{formatClock(selectedLine.end)}</span><b>{selectedLine.edited || '未填写歌词'}</b><small>原句：{selectedLine.original}</small></div>
-                        <div className="compare-switch"><button className={comparison?.mode !== 'generated' ? 'compare-active' : ''} onClick={() => playOriginal(selectedIndex)}><AudioLines size={14} />原唱</button><button className={comparison?.mode === 'generated' ? 'compare-active compare-new' : ''} onClick={() => void requestLinePreview(selectedIndex)} disabled={previewJob?.status === 'queued' || previewJob?.status === 'running'} title="重新生成这句并在完成后播放"><WandSparkles size={14} />替换试听{previewJob?.status === 'running' || previewJob?.status === 'queued' ? <LoaderCircle size={13} className="spin" /> : null}</button></div>
-                        <div className="player-card"><div className={`player-art ${comparison?.mode === 'generated' ? 'player-art-new' : ''}`}><div className="player-eq">{Array.from({ length: 20 }, (_, index) => <i key={index} style={{ height: `${12 + ((index * 17 + selectedIndex * 7) % 31)}px` }} />)}</div><span>{comparison?.mode === 'generated' ? 'RE-SUNG TAKE' : 'ORIGINAL TAKE'}</span></div>{comparison?.src ? <AudioPlayer key={comparison.src} src={comparison.src} durationHint={selectedLine.end - selectedLine.start} label={comparison.mode === 'generated' ? '重唱试听' : '原唱试听'} variant="inspector" autoPlay={Boolean(comparison.autoPlay)} /> : <div className="player-wait">{previewJob?.status === 'running' || previewJob?.status === 'queued' ? <><LoaderCircle size={15} className="spin" />{previewJob.label}</> : <>点上方按钮开始试听</>}</div>}</div>
+                        <div className="compare-switch"><button className={comparison?.mode !== 'generated' ? 'compare-active' : ''} onClick={() => playOriginal(selectedIndex)}><AudioLines size={14} />原唱</button><button className={comparison?.mode === 'generated' ? 'compare-active compare-new' : ''} onClick={() => void requestLinePreview(selectedIndex)} disabled={renderLocked} title="重新生成这句并在完成后播放"><WandSparkles size={14} />替换试听{previewJob?.status === 'running' || previewJob?.status === 'queued' ? <LoaderCircle size={13} className="spin" /> : null}</button></div>
+                        <div className="player-card"><div className={`player-art ${comparison?.mode === 'generated' ? 'player-art-new' : ''}`}><div className="player-eq">{Array.from({ length: 20 }, (_, index) => <i key={index} style={{ height: `${12 + ((index * 17 + selectedIndex * 7) % 31)}px` }} />)}</div><span>{comparison?.mode === 'generated' ? 'RE-SUNG TAKE' : 'ORIGINAL TAKE'}</span></div>{comparison?.src ? <AudioPlayer key={comparison.src} src={comparison.src} durationHint={selectedLine.end - selectedLine.start} label={comparison.mode === 'generated' ? '重唱试听' : '原唱试听'} variant="inspector" autoPlay={flow.stage === 'edit' && Boolean(comparison.autoPlay)} /> : <div className="player-wait">{previewJob?.status === 'running' || previewJob?.status === 'queued' ? <><LoaderCircle size={15} className="spin" />{previewJob.label}</> : <>点上方按钮开始试听</>}</div>}</div>
+                        <div className="line-reference" onClick={(event) => event.stopPropagation()}>
+                          <span><Mic2 size={11} />原唱参考</span>
+                          <select
+                            value={selectedLine.voice_reference_index == null ? '' : String(selectedLine.voice_reference_index)}
+                            onChange={(event) => setLineVoiceReference(selectedIndex, event.target.value === '' ? null : Number(event.target.value))}
+                            disabled={timingLocked || lineMutationSaving}
+                            aria-label={`第 ${selectedIndex + 1} 句的声纹参考`}
+                            title="选择歌曲中任意一条 LRC 歌词对应的原唱片段作为参考"
+                          >
+                            <option value="">本句原唱</option>
+                            {project.segments.map((source, sourceIndex) => source.original.trim() ? (
+                              <option key={`${source.start}-${sourceIndex}`} value={sourceIndex}>
+                                {`第 ${sourceIndex + 1} 句 · ${formatLrcTimestamp(source.start)} · ${source.original}`}
+                              </option>
+                            ) : null)}
+                          </select>
+                        </div>
+                        <div className="render-control-group preview-steps"><label htmlFor="preview-step-range"><span>试听与整轨步数</span><b>{steps}<small> / 64</small></b></label><input id="preview-step-range" type="range" min="8" max="64" step="4" value={steps} onChange={(event) => setSteps(Number(event.target.value))} disabled={timingLocked} /><div className="range-captions"><span>更快</span><span>越高越慢，细节计算越多</span><span>更细</span></div></div>
                         <div className="pitch-control">
                           <label htmlFor="pitch-shift-range"><span>重唱旋律移调</span><b>{pitchShift > 0 ? `+${pitchShift}` : pitchShift}<small> 半音</small></b></label>
-                          <input id="pitch-shift-range" type="range" min="-12" max="12" step="1" value={pitchShift} onChange={(event) => setPitchShift(Number(event.target.value))} disabled={generationBusy || previewBusy} />
+                          <input id="pitch-shift-range" type="range" min="-12" max="12" step="1" value={pitchShift} onChange={(event) => setPitchShift(Number(event.target.value))} disabled={timingLocked} />
                           <div className="range-captions"><span>−12</span><span>低一个八度可试 +12</span><span>+12</span></div>
-                          <small>只调整生成旋律，原曲伴奏不变；试听与整曲共用此设置。</small>
+                          <small>只调整生成旋律，原曲伴奏不变，试听与整曲共用此设置。</small>
                         </div>
                         <div className="inspector-help"><span className="help-dot">i</span>{comparison?.mode === 'generated' ? '替换试听会重新生成这一句，完成后自动播放。' : '点击原唱后直接播放源文件中的对应句。'}</div>
                         {previewJob && <div className={`preview-status ${previewJob.status}`}><span>{statusLabel(previewJob.status)}</span><small>{previewJob.label}</small>{previewJob.status === 'failed' && <small>{previewJob.error}</small>}</div>}
                       </> : <div className="inspector-empty"><Headphones size={26} /><b>选一句歌词开始试听</b><span>逐句听原唱与重唱的差异</span></div>}
                     </div>
-                    <div className="tip-card"><Sparkles size={15} /><div><b>小提示</b><span>先用 32 步试听确认节奏和咬字，再将整曲步数调高。64 步耗时最长。</span></div></div>
+                    <button className="button button-primary flow-render-link" onClick={() => flow.go('render')}>下一步 · 生成人声 <ChevronRight size={16} /></button>
                   </aside>
                 </section>
+                  </div>
+                  {flow.stage === 'render' && <div className="studio-stage">
+                    <section className="panel studio-render">
+                      <div className="studio-heading"><div className="step-chip">02 <span>VOCAL STEM</span></div>
+                        <h2>用原唱音色重唱</h2>
+                        <p>{reusable?.size ? `复用 ${reusable.size} 句，待重唱 ${pendingCount} 句。已试听的干声也会用于拼接。` : '首次逐句重唱全部歌词。修改后只补唱受影响的句子，句间保持静音。'}</p>
+                      </div>
+                      <div className="studio-controls">
+                        <div className="render-controls">
+                          <h3>重唱参数</h3>
+                        <div className="render-control-group"><label htmlFor="step-range"><span>扩散步数</span><b>{steps}<small> / 64</small></b></label><input id="step-range" type="range" min="8" max="64" step="4" value={steps} onChange={(event) => setSteps(Number(event.target.value))} disabled={timingLocked} /><div className="range-captions"><span>更快</span><span>越高越慢，细节计算越多</span><span>更细</span></div></div>
+                        <div className="pitch-control">
+                          <label htmlFor="render-pitch"><span>重唱旋律移调</span><b>{pitchShift > 0 ? `+${pitchShift}` : pitchShift}<small> 半音</small></b></label>
+                          <input id="render-pitch" type="range" min="-12" max="12" step="1" value={pitchShift} onChange={(event) => setPitchShift(Number(event.target.value))} disabled={timingLocked} />
+                          <div className="range-captions"><span>−12</span><span>低一个八度可试 +12</span><span>+12</span></div>
+                          <small>只调整生成旋律，原曲伴奏不变，试听与整曲共用此设置。</small>
+                        </div>
+                        </div>
+                        <div className="render-controls">
+                          <h3>人声后处理</h3>
+                        <div className="render-control-group vocal-postprocess-controls">
+                          <label className="postprocess-check-label" htmlFor="normalize-vocals"><span><input id="normalize-vocals" type="checkbox" checked={normalizeVocals} onChange={(event) => setNormalizeVocals(event.target.checked)} disabled={timingLocked} />统一人声音量</span>{normalizeVocals && <b>{targetVocalLufs} <small>LUFS</small></b>}</label>
+                          {normalizeVocals && <><input id="target-vocal-lufs" type="range" min="-24" max="-12" step="1" value={targetVocalLufs} onChange={(event) => setTargetVocalLufs(Number(event.target.value))} disabled={timingLocked} /><div className="range-captions"><span>更轻 −24</span><span>更响 −12</span></div></>}
+                          <label htmlFor="denoise-strength"><span>降噪强度</span><b>{denoiseStrength === 0 ? '关闭' : `${denoiseStrength}%`}</b></label>
+                          <input id="denoise-strength" type="range" min="0" max="80" step="5" value={denoiseStrength} onChange={(event) => setDenoiseStrength(Number(event.target.value))} disabled={timingLocked} />
+                          <div className="range-captions"><span>关闭</span><span>仅处理新生成句</span><span>增强</span></div>
+                          {hasVocalDraft && <button className="button button-quiet mix-apply-button" onClick={() => void reprocessVocalDraft()} disabled={!vocalPostprocessSettingsChanged || vocalPostprocessBusy || generationBusy || voiceConversionBusy || vocalMixBusy || timingSaving || draftSaveStatus !== 'saved'}>{vocalPostprocessBusy ? <LoaderCircle size={12} className="spin" /> : <RefreshCw size={12} />}{needsVocalRebuild ? '仅用生成片段重拼' : '重新处理人声版'}</button>}
+                        </div>
+                      </div>
+                      </div>
+                      <div className="render-action">{generationBusy || vocalPostprocessBusy ? <button className="button button-danger" onClick={cancelGeneration}><Square size={15} fill="currentColor" />停止当前任务</button> : <>
+                        <button className="button button-primary button-render" onClick={() => void startGeneration()} disabled={!renderCount || renderLocked}>
+                          <WandSparkles size={17} />{pendingCount === 0 ? '直接重新拼接' : reusable?.size ? '补唱并拼接' : '生成整轨人声'}
+                          {pendingCount !== null && <span>{pendingCount || renderCount} 句</span>}
+                        </button>
+                        {Boolean(reusable?.size) && <button className="text-button" onClick={() => void startGeneration(true)} disabled={renderLocked}>全部重新生成</button>}
+                      </>}</div>
+                    </section>
+                    {project.vocal_draft && <section className="panel vocal-draft-panel">
+                      <div className="vocal-draft-icon"><Mic2 size={17} /></div>
+                      <div className="final-title vocal-draft-title"><span className="micro-label">VOCAL STEM · {project.vocal_draft.changed_lines} 句重唱</span><b>{project.legacy_voice ? '旧版人声' : '原唱音色 · 改词人声'}</b><small>{project.vocal_draft.normalize_vocals ? `统一音量 ${project.vocal_draft.target_lufs} LUFS` : '未统一人声音量'} · {project.vocal_draft.denoise_strength ? `降噪 ${project.vocal_draft.denoise_strength}%` : '未降噪'}</small></div>
+                      <AudioPlayer src={`${projectAsset(project.id, 'edited-vocals')}?v=${project.vocal_draft.created_at}`} durationHint={project.duration} label="改词人声版" variant="master" />
+                      <a className="button button-quiet vocal-download" href={projectAsset(project.id, 'edited-vocals')} download><Download size={14} />下载人声 WAV</a>
+                      {project.vocal_draft.changed_lines < renderCount && <small className="vocal-draft-settings-note">当前版本已重唱 {project.vocal_draft.changed_lines} / {renderCount} 句。重新拼接可补齐剩余歌词。</small>}
+                      {vocalPostprocessSettingsChanged && <small className="vocal-draft-settings-note">{needsVocalRebuild ? '旧版人声可能含原唱。「仅用生成片段重拼」只使用已生成的唱句。' : '后处理选项已改动，请先重新处理并试听。'}</small>}
+                    </section>}
+                  </div>}
+                  <div className="studio-stage" hidden={flow.stage !== 'convert'}>
+                    {(!canContinue) &&
+                      <RenderRequired flow={flow} legacy={project.legacy_voice} pending={vocalPostprocessSettingsChanged} />}
+                    {!project.legacy_voice && <VoiceConversionPanel phraseCount={project.phrase_count} key={project.id} projectId={project.id} conversion={project.voice_conversion} sourceReady={canContinue} busy={timingLocked || draftSaveStatus !== 'saved'} refreshToken={voiceRefresh} onManage={() => setShowVoiceManager(true)} onJob={connectVoiceJob} />}
+                  </div>
+                  {flow.stage === 'mix' && <div className="studio-stage">
+                    {!canContinue || (!hasVocalDraft && !project.voice_conversion) ?
+                      <RenderRequired flow={flow} legacy={project.legacy_voice} pending={vocalPostprocessSettingsChanged} /> :
+                      <section className="panel studio-render">
+                        <div className="studio-heading"><div className="step-chip">04 <span>MASTER</span></div><h2>合成整曲</h2></div>
+                        <MixSource flow={flow} voice={project.voice_conversion?.voice_name} base="原唱音色 · 改词人声" disabled={timingLocked} convertedOnly={!hasVocalDraft} />
+                        <div className="studio-controls">
+                          <div className="render-controls">
+                        <div className="render-control-group mix-volume-control"><label htmlFor="accompaniment-volume-range"><span>成片伴奏音量</span><span className="mix-volume-value"><input aria-label="成片伴奏音量百分比" type="number" min="0" max="200" step="1" value={accompanimentVolumePercent} onChange={(event) => setAccompanimentVolumePercent(Math.max(0, Math.min(200, Number(event.target.value) || 0)))} disabled={generationBusy || vocalPostprocessBusy || vocalMixBusy} />%</span></label><input id="accompaniment-volume-range" type="range" min="0" max="200" step="1" value={accompanimentVolumePercent} onChange={(event) => setAccompanimentVolumePercent(Number(event.target.value))} disabled={generationBusy || vocalPostprocessBusy || vocalMixBusy} /><div className="range-captions"><span>0%</span><span>100% 原始音量</span><span>200%</span></div>{accompanimentVolumePercent > 100 && <small className="mix-volume-warning">高于 100% 可能导致峰值削波</small>}</div>
+                          </div>
+                          <div className="render-controls">
+                        <div className="render-control-group vocal-postprocess-controls">
+                          <label className="postprocess-check-label" htmlFor="full-song-accompaniment"><span><input id="full-song-accompaniment" type="checkbox" checked={useFullSongAccompaniment} onChange={(event) => setUseFullSongAccompaniment(event.target.checked)} disabled={generationBusy || vocalPostprocessBusy || vocalMixBusy} />使用整曲去人声伴奏</span></label>
+                          <small className="postprocess-note">从原曲全长减去分离人声，保留句间伴奏。可能残留少量原唱。</small>
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flow-actions">
+                      <button className="button button-primary vocal-mix-button" onClick={() => void mixVocalDraft(flow.converted)} disabled={timingLocked || draftSaveStatus !== 'saved' || (!hasVocalDraft && !flow.converted)} title={vocalPostprocessSettingsChanged ? '先重新处理人声版，再合成到伴奏' : '将当前试听的人声版与伴奏合成'}>{vocalMixBusy ? <LoaderCircle size={13} className="spin" /> : <Volume2 size={14} />}{vocalMixBusy ? '正在合成…' : hasGeneratedSong ? '重新合成到伴奏' : '合成到伴奏'}</button>
+                        </div>
+                      </section>}
+                    {hasGeneratedSong && <section className="panel final-panel"><div className="final-icon"><Check size={19} /></div><div className="final-title"><span className="micro-label">FINAL MASTER · {project.last_generation?.steps} STEPS</span><b>{project.legacy_voice ? '历史成品' : project.last_generation?.voice_converted ? '换声版成品' : '原唱音色成品'}</b><small>{project.last_generation?.changed_lines} 句重唱{project.last_generation?.pitch_shift ? ` · 旋律 ${project.last_generation.pitch_shift > 0 ? '+' : ''}${project.last_generation.pitch_shift} 半音` : ''} · 伴奏 {project.last_generation?.accompaniment_volume_percent ?? 100}% · WAV / 44.1 kHz</small></div><AudioPlayer src={`${projectAsset(project.id, 'final')}?v=${project.last_generation?.created_at}`} durationHint={project.duration} label="整曲成品" variant="master" /><a className="button button-download" href={projectAsset(project.id, 'final')} download><Download size={16} />下载 WAV</a></section>}
+                  </div>}
+                  {flow.stage !== 'edit' && <FlowNext flow={flow} ready={canContinue && Boolean(hasVocalDraft || project.voice_conversion)}
+                    voice={project.voice_conversion?.voice_name} convertedOnly={!hasVocalDraft} />}
+                </>
               )}
             </>
           )}
@@ -1464,35 +1403,7 @@ function App() {
           </>}
         </div>
       </main>
-      {showSingerManager && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowSingerManager(false); }}>
-        <section className="panel singer-modal" role="dialog" aria-modal="true" aria-label="歌手管理">
-          <div className="singer-modal-heading"><div><div className="step-chip"><Mic2 size={13} /> VOICE LIBRARY</div><h2>歌手管理</h2><p>保存常用音色参考；选用后，工程里的每句都会复用同一位歌手。</p></div><button className="icon-button" aria-label="关闭歌手管理" onClick={() => setShowSingerManager(false)}><X size={16} /></button></div>
-          {singerError && <div className="alert alert-error singer-modal-error"><X size={15} /><span>{singerError}</span><button onClick={() => setSingerError('')} aria-label="关闭错误"><X size={13} /></button></div>}
-          <div className="singer-manager-layout">
-            <form className="singer-form" onSubmit={(event) => { event.preventDefault(); void saveSinger(); }}>
-              <div className="singer-form-title"><b>{editingSingerId ? '编辑歌手资料' : '添加歌手'}</b>{editingSingerId && <button type="button" className="text-button" onClick={resetSingerForm}>取消编辑</button>}</div>
-              <label>歌手名称<input value={singerName} maxLength={50} onChange={(event) => setSingerName(event.target.value)} placeholder="例如：主唱 A" /></label>
-              <label>参考音频中的歌词<textarea value={singerReferenceText} maxLength={500} onChange={(event) => setSingerReferenceText(event.target.value)} placeholder="请填写参考音频里实际唱出的歌词" rows={3} /></label>
-              <div className="singer-audio-field"><span>清晰的独唱参考音频</span><small>{editingSingerId ? '不选新文件则保留原音频' : '建议 5–7 秒，接受 3–20 秒'}</small><input ref={singerAudioInput} type="file" accept=".wav,.mp3,.flac,.ogg,audio/*" onChange={(event) => setSingerAudioFile(event.target.files?.[0] || null)} /><small>{singerAudioFile ? singerAudioFile.name : editingSingerId ? '未选择替换文件' : 'WAV / MP3 / FLAC / OGG'}</small></div>
-              <button className="button button-primary singer-save-button" type="submit" disabled={singerSaving}>{singerSaving ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />}{singerSaving ? '保存中…' : '保存歌手资料'}</button>
-              <p className="singer-form-tip">歌手资料仅保存在本机。工程选用后会保存一份独立副本，后续片段固定使用它。</p>
-            </form>
-            <div className="singer-library-list">
-              <div className="singer-list-heading"><b>已保存的歌手</b><span>{singers.length} 位</span></div>
-              {singers.length === 0 ? <div className="singer-library-empty"><Mic2 size={24} /><b>还没有歌手资料</b><span>添加参考音频后，即可在新工程中快捷选择。</span></div> : singers.map((profile) => {
-                const selected = workspace === 'rewrite' && project ? project.singer_profile?.id === profile.id : selectedSingerId === profile.id;
-                const needsProjectSync = Boolean(workspace === 'rewrite' && project && selected && project.singer_profile?.updated_at !== profile.updated_at);
-                return <article className={`singer-profile-card ${selected ? 'singer-profile-selected' : ''}`} key={profile.id}>
-                  <div className="singer-profile-heading"><div><b>{profile.name}</b><span>{profile.duration.toFixed(1)} 秒</span></div>{selected && <small><Check size={11} />当前选用</small>}</div>
-                  <p>{profile.reference_text}</p>
-                  <AudioPlayer src={profile.audio_url} durationHint={profile.duration} label={`${profile.name}参考人声`} variant="inspector" />
-                  <div className="singer-profile-actions"><button className="button button-quiet" onClick={() => void selectSingerFromLibrary(profile)} disabled={projectSingerSaving}>{needsProjectSync ? '同步到工程' : selected ? '已选用' : '选用'}</button><button className="icon-button" aria-label={`编辑${profile.name}`} onClick={() => editSinger(profile)}><Pencil size={14} /></button><button className="icon-button singer-delete-button" aria-label={`删除${profile.name}`} onClick={() => void removeSinger(profile)}><Trash2 size={14} /></button></div>
-                </article>;
-              })}
-            </div>
-          </div>
-        </section>
-      </div>}
+      {showVoiceManager && <VoiceModelManager onClose={() => { setShowVoiceManager(false); setVoiceRefresh((value) => value + 1); }} onChanged={() => setVoiceRefresh((value) => value + 1)} />}
       {showSettings && <div className="modal-backdrop setup-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) closeSettings(); }}>
         <section className="panel setup-modal" role="dialog" aria-modal="true" aria-label="设置与模型">
           <div className="singer-modal-heading">
@@ -1549,128 +1460,8 @@ function JobMeter({ job }: { job: Job | null }) {
 function JobBanner({ job, onCancel }: { job: Job | null; onCancel: () => void }) {
   if (!job) return null;
   const isBusy = job.status === 'queued' || job.status === 'running';
-  return <section className={`panel job-banner ${isBusy ? 'job-working' : job.status}`}><div className="job-banner-icon">{job.status === 'succeeded' ? <Check size={19} /> : job.status === 'failed' ? <X size={19} /> : <LoaderCircle size={19} className={isBusy ? 'spin' : ''} />}</div><div className="job-banner-copy"><span className="micro-label">{job.kind === 'prepare' ? 'AUDIO PREPARATION' : 'SONG RENDER QUEUE'} · {statusLabel(job.status)}</span><b>{job.label}</b>{job.error && <small>{job.error}</small>}</div>{job.line_count && <div className="job-line-count"><b>{job.lines_done ?? 0}<small>/{job.line_count}</small></b><span>句</span></div>}<JobMeter job={job} />{isBusy && job.kind === 'generate_song' && <button className="icon-button cancel-job" onClick={onCancel} title="停止任务"><Square size={14} /></button>}</section>;
+  return <section className={`panel job-banner ${isBusy ? 'job-working' : job.status}`}><div className="job-banner-icon">{job.status === 'succeeded' ? <Check size={19} /> : job.status === 'failed' ? <X size={19} /> : <LoaderCircle size={19} className={isBusy ? 'spin' : ''} />}</div><div className="job-banner-copy"><span className="micro-label">{job.kind === 'prepare' ? 'AUDIO PREPARATION' : 'SONG RENDER QUEUE'} · {statusLabel(job.status)}</span><b>{job.label}</b>{job.error && <small>{job.error}</small>}</div>{Boolean(job.line_count) && <div className="job-line-count"><b>{job.lines_done ?? 0}<small>/{job.line_count}</small></b><span>句</span></div>}<JobMeter job={job} />{isBusy && ['generate_song', 'postprocess_vocals', 'voice_conversion'].includes(job.kind) && <button className="icon-button cancel-job" onClick={onCancel} title="停止任务"><Square size={14} /></button>}</section>;
 }
 
-function formatAudioTime(seconds: number) {
-  if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
-  const minutes = Math.floor(seconds / 60).toString().padStart(2, '0');
-  const remainder = Math.floor(seconds % 60).toString().padStart(2, '0');
-  return `${minutes}:${remainder}`;
-}
-
-function AudioPlayer({
-  src,
-  durationHint = 0,
-  label,
-  variant,
-  autoPlay = false,
-}: {
-  src: string;
-  durationHint?: number;
-  label: string;
-  variant: 'source' | 'master' | 'inspector';
-  autoPlay?: boolean;
-}) {
-  const audioRef = useRef<HTMLAudioElement>(null);
-  const [playing, setPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [actualDuration, setActualDuration] = useState(0);
-  const [muted, setMuted] = useState(false);
-  const [loadError, setLoadError] = useState(false);
-  const duration = actualDuration || durationHint;
-
-  useEffect(() => {
-    setPlaying(false);
-    setCurrentTime(0);
-    setActualDuration(0);
-    setLoadError(false);
-  }, [src]);
-
-  useEffect(() => {
-    if (!autoPlay) return;
-    const audio = audioRef.current;
-    if (!audio) return;
-    let cancelled = false;
-    void audio.play().then(() => {
-      if (!cancelled) setLoadError(false);
-    }).catch(() => {
-      if (!cancelled) setLoadError(true);
-    });
-    return () => { cancelled = true; };
-  }, [autoPlay, src]);
-
-  const togglePlayback = async () => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    if (audio.paused) {
-      try {
-        await audio.play();
-        setLoadError(false);
-      } catch {
-        setLoadError(true);
-      }
-    } else {
-      audio.pause();
-    }
-  };
-
-  const seek = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const audio = audioRef.current;
-    const nextTime = Number(event.currentTarget.value);
-    if (audio && Number.isFinite(nextTime)) {
-      audio.currentTime = nextTime;
-      setCurrentTime(nextTime);
-    }
-  };
-
-  const toggleMute = () => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    audio.muted = !audio.muted;
-    setMuted(audio.muted);
-  };
-
-  return (
-    <div className={`audio-player audio-player-${variant}`} role="group" aria-label={label}>
-      <audio
-        ref={audioRef}
-        className="audio-element"
-        src={src}
-        preload="none"
-        onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)}
-        onLoadedMetadata={(event) => {
-          setActualDuration(Number.isFinite(event.currentTarget.duration) ? event.currentTarget.duration : 0);
-          setLoadError(false);
-        }}
-        onDurationChange={(event) => setActualDuration(Number.isFinite(event.currentTarget.duration) ? event.currentTarget.duration : 0)}
-        onPlay={() => setPlaying(true)}
-        onPause={() => setPlaying(false)}
-        onEnded={() => setPlaying(false)}
-        onError={() => setLoadError(true)}
-      />
-      <button className="audio-play" type="button" aria-label={playing ? `暂停${label}` : `播放${label}`} onClick={() => void togglePlayback()}>
-        {playing ? <Pause size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" />}
-      </button>
-      <span className="audio-clock">{formatAudioTime(currentTime)}</span>
-      <input
-        className="audio-seek"
-        type="range"
-        min={0}
-        max={Math.max(duration, 0.1)}
-        step={0.1}
-        value={Math.min(currentTime, Math.max(duration, 0.1))}
-        style={{ '--audio-progress': `${duration ? Math.min(100, (currentTime / duration) * 100) : 0}%` } as React.CSSProperties}
-        aria-label={`${label}播放进度`}
-        onChange={seek}
-      />
-      <span className="audio-clock audio-total">{formatAudioTime(duration)}</span>
-      <button className={`audio-mute ${muted ? 'is-muted' : ''}`} type="button" aria-label={muted ? `取消静音${label}` : `静音${label}`} onClick={toggleMute}>
-        {muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
-      </button>
-      {loadError && <span className="audio-error">音频加载失败</span>}
-    </div>
-  );
-}
 
 export default App;

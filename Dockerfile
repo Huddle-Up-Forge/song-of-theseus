@@ -71,7 +71,7 @@ COPY --from=plus-source /upstream/LICENSE /opt/YingMusic-Singer-Plus/LICENSE
 COPY --from=plus-source /upstream/LICENSE-STABILITY /opt/YingMusic-Singer-Plus/LICENSE-STABILITY
 COPY --from=plus-source /upstream/README.md /opt/YingMusic-Singer-Plus/README.md
 
-RUN mkdir -p /data/models /data/sessions /data/singers \
+RUN mkdir -p /data/models /data/sessions /data/voice-models \
     && python -c "import torch, torchaudio; print('PyTorch', torch.__version__, 'CUDA', torch.version.cuda, 'torchaudio', torchaudio.__version__)" \
     && python -c "from src.YingMusicSinger.infer.YingMusicSinger import YingMusicSinger; print('YingMusic-Singer-Plus inference imports ready')"
 

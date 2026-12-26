@@ -12,6 +12,7 @@ import gc
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import uuid
@@ -64,6 +65,7 @@ OFFSET_RE = re.compile(r"\[offset:([+-]?\d+)\]", re.IGNORECASE)
 _MODEL_LOCK = threading.Lock()
 _singer: Any | None = None
 _singer_error: str | None = None
+_singer_on_device = False
 _plus_dll_directory: Any | None = None
 _demucs_model: torch.nn.Module | None = None
 
@@ -180,6 +182,7 @@ def _transcribe_lyrics(
     progress: Callable[[float, str], None],
 ) -> tuple[str, str]:
     """Run local Chinese Whisper ASR over the separated vocal stem."""
+    release_singing_gpu(unload=True)
     model = None
     dll_directory = None
     try:
@@ -290,6 +293,7 @@ def _separate_stems(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run one htdemucs pass, keeping the separator off GPU after the job."""
     global _demucs_model
+    release_singing_gpu(unload=True)
     if _demucs_model is None:
         if not model_assets.demucs_model_ready():
             raise WorkflowError("请先在设置中下载 htdemucs 权重，或上传本地检查点。")
@@ -297,7 +301,6 @@ def _separate_stems(
 
     if progress:
         progress(0.10, "将 htdemucs 放到 GPU，准备分离人声")
-    _demucs_model.to(DEVICE)
     progress_module = None
     original_tqdm = None
 
@@ -324,6 +327,7 @@ def _separate_stems(
         progress_module.tqdm = report_chunks
 
     try:
+        _demucs_model.to(DEVICE)
         with torch.inference_mode():
             estimates = apply_demucs(
                 _demucs_model,
@@ -381,8 +385,8 @@ def _configure_plus_runtime() -> None:
 
 
 def _get_singer() -> Any:
-    """Load the Plus checkpoint once and keep it resident for queued jobs."""
-    global _singer, _singer_error
+    """Keep the checkpoint in RAM between jobs and move it to the GPU on demand."""
+    global _singer, _singer_error, _singer_on_device
     if _singer is None:
         with _MODEL_LOCK:
             if _singer is None:
@@ -407,11 +411,45 @@ def _get_singer() -> Any:
                             / "stable_audio_2_0_vae_20hz_official.json"
                         ),
                     ).to(DEVICE).eval()
+                    _singer_on_device = True
                     print(f"{SINGING_MODEL_NAME} loaded on {DEVICE}.", flush=True)
                 except Exception as exc:
                     _singer_error = str(exc)
                     raise WorkflowError(f"{SINGING_MODEL_NAME} 加载失败：{_singer_error}") from exc
+    if not _singer_on_device:
+        with _MODEL_LOCK:
+            if not _singer_on_device:
+                _singer.to(DEVICE)
+                _singer_on_device = True
     return _singer
+
+
+def release_singing_gpu(*, unload: bool = False) -> None:
+    """Called by the single GPU worker before another engine needs CUDA."""
+    global _singer, _singer_on_device, _singer_error
+    with _MODEL_LOCK:
+        if _singer is not None and _singer_on_device:
+            if not unload:
+                _singer.to("cpu")
+            else:
+                _singer = None
+            _singer_on_device = False
+        if unload:
+            _singer = None
+            _singer_error = None
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def release_inference_gpu() -> None:
+    """Release resident models before starting an isolated conversion process."""
+    global _demucs_model
+    release_singing_gpu(unload=True)
+    _demucs_model = None
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def _run_plus_inference(
@@ -421,15 +459,15 @@ def _run_plus_inference(
     steps: int,
     seed: int,
     *,
-    ref_audio_path: str | Path | None = None,
-    ref_text: str | None = None,
+    ref_audio_path: str | Path,
+    ref_text: str,
 ) -> np.ndarray:
     """Run Plus inference and return float32 stereo audio at 44.1 kHz."""
     singer = _get_singer()
     waveform, sample_rate = singer(
-        ref_audio_path=str(ref_audio_path or project["prompt_path"]),
+        ref_audio_path=str(ref_audio_path),
         melody_audio_path=str(melody_audio_path),
-        ref_text=str(ref_text if ref_text is not None else project["prompt_text"]),
+        ref_text=ref_text,
         target_text=target_text.strip(),
         lrc_align_mode="sentence_level",
         sil_len_to_end=0.5,
@@ -456,35 +494,35 @@ def _run_plus_inference(
 
 
 def _line_voice_reference(project: dict[str, Any], index: int) -> tuple[Path, str]:
-    """Use a chosen source lyric line as the target's voice reference.
-
-    Without a per-line selection, an explicitly selected singer profile stays
-    project-wide; otherwise each line uses its own original vocal segment.
-    """
-    prompt_path = Path(project["prompt_path"])
-    prompt_text = str(project["prompt_text"])
+    """Only the source song may condition a rewrite, including short-line fallback."""
+    def fallback() -> tuple[Path, str]:
+        path = project.get("source_prompt_path")
+        text = project.get("source_prompt_text")
+        if not path and not project.get("singer_profile"):
+            path, text = project.get("prompt_path"), project.get("prompt_text")
+        if not path or not text or not Path(path).is_file() or Path(path).name.startswith("voice_profile_"):
+            raise WorkflowError("缺少原唱参考，请在本曲中选择一条有歌词的原唱片段。")
+        return Path(path), str(text)
     segments = project.get("segments", [])
     vocals_path = project.get("vocals_path")
     if index < 0 or index >= len(segments) or not vocals_path:
-        return prompt_path, prompt_text
+        return fallback()
 
     segment = segments[index]
     reference_index = segment.get("voice_reference_index")
     if reference_index is None:
-        if project.get("singer_profile"):
-            return prompt_path, prompt_text
         reference_index = index
     try:
         reference_index = int(reference_index)
     except (TypeError, ValueError):
-        return prompt_path, prompt_text
+        return fallback()
     if reference_index < 0 or reference_index >= len(segments):
-        return prompt_path, prompt_text
+        return fallback()
 
     reference_segment = segments[reference_index]
     original_text = str(reference_segment.get("original", "")).strip()
     if not original_text or not Path(vocals_path).is_file():
-        return prompt_path, prompt_text
+        return fallback()
 
     reference_path = (
         Path(project["session_dir"])
@@ -495,13 +533,13 @@ def _line_voice_reference(project: dict[str, Any], index: int) -> tuple[Path, st
     start = max(0.0, float(reference_segment["start"]))
     end = min(float(project["duration"]), float(reference_segment["end"]))
     if end <= start:
-        return prompt_path, prompt_text
+        return fallback()
 
     with sf.SoundFile(vocals_path) as vocals_file:
         first_sample = min(vocals_file.frames, int(round(start * vocals_file.samplerate)))
         last_sample = min(vocals_file.frames, int(round(end * vocals_file.samplerate)))
         if last_sample - first_sample < int(0.3 * vocals_file.samplerate):
-            return prompt_path, prompt_text
+            return fallback()
         vocals_file.seek(first_sample)
         reference_audio = vocals_file.read(
             last_sample - first_sample, dtype="float32", always_2d=True
@@ -548,9 +586,6 @@ def prepare_session(
     original_path: Path,
     lrc_text: str | None,
     progress: Callable[[float, str], None],
-    singer_reference_path: Path | None = None,
-    singer_reference_text: str | None = None,
-    singer_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     progress(0.02, "读取原曲和 LRC")
     try:
@@ -622,7 +657,6 @@ def prepare_session(
         "prompt_text": prompt_segment.get("original", "").strip() or segments[0]["original"],
         "source_prompt_path": str(prompt_path),
         "source_prompt_text": prompt_segment.get("original", "").strip() or segments[0]["original"],
-        "singer_profile": None,
         "sample_rate": DEMUCS_SAMPLE_RATE,
         "duration": duration,
         "status": "ready",
@@ -631,17 +665,6 @@ def prepare_session(
         "created_at": None,
         "last_generation": None,
     }
-    if singer_reference_path and singer_reference_text and singer_profile:
-        profile_prompt_path = session_dir / f"voice_profile_{singer_profile['id']}{singer_reference_path.suffix.lower()}"
-        if singer_reference_path.resolve() != profile_prompt_path.resolve():
-            shutil.copy2(singer_reference_path, profile_prompt_path)
-        project["prompt_path"] = str(profile_prompt_path)
-        project["prompt_text"] = singer_reference_text.strip()
-        project["singer_profile"] = {
-            "id": singer_profile["id"],
-            "name": singer_profile["name"],
-            "updated_at": singer_profile["updated_at"],
-        }
     _write_project(project)
     progress(1.0, f"分离完成，读取到 {len(segments)} 句歌词")
     return project
@@ -859,6 +882,37 @@ def _write_midi_section(
     clip.write(str(output_path))
 
 
+def midi_reference(session_dir: Path) -> tuple[Path, str]:
+    """MIDI has no source vocal. Keep one fixed guide across all its phrases."""
+    default = session_dir / "voice_prompt_default.wav"
+    bundled = ROOT / "resources" / "audios" / "male.wav"
+    speech = session_dir / "voice_prompt_speech.wav"
+    if not default.is_file() and not speech.is_file() and bundled.is_file():
+        shutil.copyfile(bundled, default)
+    if default.is_file():
+        return default, "在爱的回归线，又期待相见。"
+
+    # Deployments without the legacy sample already need eSpeak NG for Plus.
+    text = "今天我们一起练习发声，保持轻松自然。"
+    if not speech.is_file():
+        program = PLUS_ESPEAK_DIR / "espeak-ng.exe"
+        command = [str(program), f"--path={PLUS_ESPEAK_DIR}"] if program.is_file() else ["espeak-ng"]
+        temporary = session_dir / f".midi-prompt-{uuid.uuid4().hex}.wav"
+        try:
+            subprocess.run(
+                [*command, "-v", "cmn", "-s", "150", "-w", str(temporary), "--stdin"],
+                input=text.encode("utf-8"),
+                check=True, capture_output=True, timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            temporary.replace(speech)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise WorkflowError("无法创建 MIDI 基础参考，请检查 eSpeak NG 安装。") from exc
+        finally:
+            temporary.unlink(missing_ok=True)
+    return speech, text
+
+
 def generate_midi_segment(
     project: dict[str, Any],
     index: int,
@@ -905,12 +959,15 @@ def generate_midi_segment(
     )
 
     progress(0.12, f"第 {index + 1} 段：Plus 使用 MIDI 音高引导生成（{steps} 步）")
+    reference, reference_text = midi_reference(Path(project["session_dir"]))
     result = _run_plus_inference(
         project,
         guide_path,
         lyrics,
         steps,
         seed=20_250 + index,
+        ref_audio_path=reference,
+        ref_text=reference_text,
     )
     if len(result) > target_length:
         result = result[:target_length]
@@ -1176,9 +1233,9 @@ def generate_preview(
     progress: Callable[[float, str], None],
     pitch_shift: int = 0,
 ) -> Path:
-    generated = _generate_vocal_segment(
-        project, index, lyrics, steps, progress, pitch_shift=pitch_shift
-    )
+    directory = Path(project["session_dir"]) / "previews"
+    dry_path = generate_line_chunk(project, index, lyrics, steps, directory, progress, pitch_shift)
+    generated = np.load(dry_path, allow_pickle=False)
     segment = project["segments"][index]
     start = int(segment["start"] * DEMUCS_SAMPLE_RATE)
     end = int(segment["end"] * DEMUCS_SAMPLE_RATE)
@@ -1186,8 +1243,7 @@ def generate_preview(
         music_file.seek(start)
         accompaniment = music_file.read(end - start, dtype="float32", always_2d=True)
     preview = np.clip(accompaniment[: len(generated)] + generated[: len(accompaniment)], -1.0, 1.0)
-    output = Path(project["session_dir"]) / "previews" / f"generated_line_{index + 1:04d}.wav"
-    output.parent.mkdir(parents=True, exist_ok=True)
+    output = dry_path.with_suffix(".wav")
     sf.write(output, preview, DEMUCS_SAMPLE_RATE, subtype="PCM_16")
     return output
 
@@ -1219,25 +1275,33 @@ def assemble_vocal_stem(
     changed: list[dict[str, Any]],
     output_name: str = "yingmusic_vocals_raw.wav",
 ) -> Path:
-    """Build a full-length vocal-only track with generated phrases inserted."""
-    with sf.SoundFile(project["vocals_path"]) as vocals_file:
-        vocals = vocals_file.read(dtype="float32", always_2d=True)
-
-    for item in changed:
-        index = int(item["index"])
+    """Place only the rendered phrases on a silent, full-length stereo timeline."""
+    frames = (round(float(project["duration"]) * DEMUCS_SAMPLE_RATE)
+              if "duration" in project else sf.info(project["vocals_path"]).frames)
+    vocals = np.zeros((frames, 2), dtype=np.float32)
+    previous_end = 0
+    indexes = sorted((int(item["index"]) for item in changed),
+                     key=lambda index: project["segments"][index]["start"])
+    for index in indexes:
         segment = project["segments"][index]
         generated = np.load(run_dir / f"line_{index + 1:04d}.npy", allow_pickle=False)
+        if generated.ndim == 1:
+            generated = generated[:, None]
+        if generated.ndim != 2 or generated.shape[1] not in (1, 2):
+            raise WorkflowError(f"第 {index + 1} 句生成音频的声道格式无效。")
         start = int(segment["start"] * DEMUCS_SAMPLE_RATE)
-        end = min(int(segment["end"] * DEMUCS_SAMPLE_RATE), len(vocals))
-        length = end - start
-        new_voice = generated[:length]
-        edge = min(int(0.05 * DEMUCS_SAMPLE_RATE), length // 2)
-        weight = np.ones(length, dtype=np.float32)
-        if edge:
-            weight[:edge] = np.linspace(0.0, 1.0, edge, endpoint=False, dtype=np.float32)
-            weight[-edge:] = np.linspace(1.0, 0.0, edge, endpoint=True, dtype=np.float32)
-        old_voice = vocals[start:end]
-        vocals[start:end] = old_voice * (1.0 - weight[:, None]) + new_voice[:length] * weight[:, None]
+        end = min(int(segment["end"] * DEMUCS_SAMPLE_RATE), frames, start + len(generated))
+        if start < 0 or end <= start:
+            raise WorkflowError(f"第 {index + 1} 句没有可拼接的音频，请检查时间范围。")
+        # The editor tolerates small overlaps. Crossfade only the shared samples
+        # of two generated phrases, keeping every other onset and tail intact.
+        overlap = max(0, min(previous_end, end) - start)
+        if overlap:
+            fade = np.linspace(0, 1, overlap + 2, dtype=np.float32)[1:-1, None]
+            shared = vocals[start:start + overlap]
+            shared += (generated[:overlap] - shared) * fade
+        vocals[start + overlap:end] = generated[overlap:end - start]
+        previous_end = max(previous_end, end)
 
     output_path = run_dir / output_name
     sf.write(output_path, np.clip(vocals, -1.0, 1.0), DEMUCS_SAMPLE_RATE, subtype="PCM_16")
@@ -1314,9 +1378,9 @@ def postprocess_vocal_stem(
 
     if denoise_strength > 0:
         for item in changed:
-            segment_start = int(round(float(item["start"]) * DEMUCS_SAMPLE_RATE))
+            segment_start = int(float(item["start"]) * DEMUCS_SAMPLE_RATE)
             segment_end = min(
-                int(round(float(item["end"]) * DEMUCS_SAMPLE_RATE)),
+                int(float(item["end"]) * DEMUCS_SAMPLE_RATE),
                 len(vocals),
             )
             if segment_end <= segment_start:
@@ -1343,23 +1407,61 @@ def postprocess_vocal_stem(
     return output_path
 
 
+def _match_mix_channels(vocals: np.ndarray, backing: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Preserve stereo when either input is mono."""
+    if vocals.shape[1] == 1 and backing.shape[1] == 2:
+        vocals = np.repeat(vocals, 2, axis=1)
+    elif backing.shape[1] == 1 and vocals.shape[1] > 1:
+        backing = np.repeat(backing, vocals.shape[1], axis=1)
+    elif backing.shape[1] != vocals.shape[1]:
+        backing = np.repeat(backing.mean(axis=1, keepdims=True), vocals.shape[1], axis=1)
+    return vocals, backing
+
+
+def full_song_accompaniment(project: dict[str, Any]) -> Path:
+    """Build a continuous backing by subtracting the separated vocals from the mix."""
+    folder = Path(project["session_dir"])
+    output = folder / "accompaniment_full_residual.wav"
+    if output.is_file():
+        return output
+    mix, _ = _load_audio_for_demucs(str(project["original_path"]))
+    temporary = folder / f".accompaniment-{uuid.uuid4().hex}.wav"
+    try:
+        with sf.SoundFile(project["vocals_path"]) as vocals_file:
+            if vocals_file.samplerate != DEMUCS_SAMPLE_RATE:
+                raise WorkflowError("原唱人声采样率与原曲工程不一致，请重新准备音轨。")
+            with sf.SoundFile(temporary, mode="w", samplerate=DEMUCS_SAMPLE_RATE,
+                              channels=2, format="WAV", subtype="FLOAT") as target:
+                for start in range(0, mix.shape[-1], DEMUCS_SAMPLE_RATE * 10):
+                    end = min(mix.shape[-1], start + DEMUCS_SAMPLE_RATE * 10)
+                    vocals = vocals_file.read(end - start, dtype="float32", always_2d=True)
+                    if vocals.shape[1] == 1:
+                        vocals = np.repeat(vocals, 2, axis=1)
+                    if len(vocals) < end - start or vocals.shape[1] != 2:
+                        raise WorkflowError("原唱人声音轨长度或声道与原曲不一致，请重新准备音轨。")
+                    target.write(mix[:, start:end].numpy().T - vocals)
+        temporary.replace(output)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return output
+
+
 def mix_vocal_stem(
     project: dict[str, Any],
     vocals_path: Path,
     accompaniment_volume_percent: int = 100,
     output_name: str = "yingmusic_edited_song.wav",
+    *,
+    use_full_song_accompaniment: bool = False,
 ) -> Path:
     """Mix an auditioned vocal stem with the separated accompaniment."""
     with sf.SoundFile(vocals_path) as vocals_file:
         vocals = vocals_file.read(dtype="float32", always_2d=True)
-    with sf.SoundFile(project["accompaniment_path"]) as accompaniment_file:
+    backing_path = full_song_accompaniment(project) if use_full_song_accompaniment else project["accompaniment_path"]
+    with sf.SoundFile(backing_path) as accompaniment_file:
         accompaniment = accompaniment_file.read(dtype="float32", always_2d=True)
 
-    if accompaniment.shape[1] != vocals.shape[1]:
-        if accompaniment.shape[1] == 1:
-            accompaniment = np.repeat(accompaniment, vocals.shape[1], axis=1)
-        else:
-            accompaniment = accompaniment[:, : vocals.shape[1]]
+    vocals, accompaniment = _match_mix_channels(vocals, accompaniment)
     if len(accompaniment) < len(vocals):
         accompaniment = np.pad(accompaniment, ((0, len(vocals) - len(accompaniment)), (0, 0)))
     accompaniment_gain = max(0, min(200, int(accompaniment_volume_percent))) / 100.0
@@ -1369,12 +1471,35 @@ def mix_vocal_stem(
     return output_path
 
 
+def mix_midi_vocals(vocals_path: Path, accompaniment_path: Path | None, output_path: Path, volume: int) -> Path:
+    """Mix a MIDI vocal render with optional backing, aligned from time zero."""
+    from math import gcd
+    from scipy.signal import resample_poly
+
+    vocals, rate = sf.read(vocals_path, dtype="float32", always_2d=True)
+    if accompaniment_path:
+        backing, backing_rate = sf.read(accompaniment_path, dtype="float32", always_2d=True)
+        if backing_rate != rate:
+            common = gcd(int(rate), int(backing_rate))
+            backing = resample_poly(backing, rate // common, backing_rate // common, axis=0).astype(np.float32)
+        vocals, backing = _match_mix_channels(vocals, backing)
+        length = max(len(vocals), len(backing))
+        vocals = np.pad(vocals, ((0, length - len(vocals)), (0, 0)))
+        backing = np.pad(backing, ((0, length - len(backing)), (0, 0)))
+        vocals = vocals + backing * (max(0, min(200, volume)) / 100.0)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(output_path, np.clip(vocals, -1, 1), rate, subtype="PCM_16")
+    return output_path
+
+
 def finalize_song(
     project: dict[str, Any],
     run_dir: Path,
     changed: list[dict[str, Any]],
     accompaniment_volume_percent: int = 100,
     output_name: str = "yingmusic_edited_song.wav",
+    *,
+    use_full_song_accompaniment: bool = False,
 ) -> Path:
     """Legacy direct-finalize helper for older runs without a vocal draft."""
     vocal_path = assemble_vocal_stem(project, run_dir, changed)
@@ -1383,5 +1508,6 @@ def finalize_song(
         vocal_path,
         accompaniment_volume_percent,
         output_name,
+        use_full_song_accompaniment=use_full_song_accompaniment,
     )
 

@@ -16,6 +16,8 @@ The Plus project acknowledges work from [F5-TTS](https://github.com/SWivid/F5-TT
 
 - [Demucs](https://github.com/facebookresearch/demucs), using the `htdemucs` checkpoint, separates vocals and accompaniment.
 - [Faster-Whisper](https://github.com/SYSTRAN/faster-whisper) runs the [Whisper large-v3 checkpoint](https://huggingface.co/openai/whisper-large-v3) for local lyric transcription.
+- [So-VITS-SVC 4.1](https://github.com/svc-develop-team/so-vits-svc/tree/730930d337d171479eadf305f96cbed4bb393e77) provides optional voice conversion. Its source is downloaded on demand under AGPL-3.0 with its upstream notices. The upstream README also states an academic purpose, requests source attribution for published conversion videos, and asks users to contact maintainers for other purposes. Review those terms before use.
+- The [ContentVec ONNX files](https://huggingface.co/NaruseMioShirakana/MoeSS-SUBModel) are distributed by their host under a GPL-3.0 model-card label. The [RMVPE project](https://github.com/yxlllc/RMVPE) supplies pitch estimation; the pinned [checkpoint mirror](https://huggingface.co/datasets/ylzz1997/rmvpe_pretrain_model) does not state a separate license in its model card. Verify rights for your intended use. User-imported singer weights have their own terms and are never bundled.
 
 These are installed or downloaded separately; their own license notices apply. The model checkpoints are not included in this repository.
 
