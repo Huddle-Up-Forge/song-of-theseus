@@ -18,6 +18,7 @@ import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+import hashlib
 from typing import Any, Literal
 
 import model_assets
@@ -347,6 +348,7 @@ class TaskScheduler:
 
     def __init__(self) -> None:
         self._condition = threading.Condition()
+        self.release_requested = threading.Event()
         self._thread: threading.Thread | None = None
         self._stopping = False
 
@@ -405,6 +407,10 @@ class TaskScheduler:
         last_activity: float | None = None
         try:
             while not self._stopping:
+                if self.release_requested.is_set():
+                    self.release_requested.clear()
+                    workflow.release_inference_gpu()
+                    last_activity = None
                 task = self._claim()
                 if task is None:
                     if last_activity is not None and time.monotonic() - last_activity >= GPU_IDLE_RELEASE_SECONDS:
@@ -971,7 +977,22 @@ class LineEdit(BaseModel):
     text: str
 
 
+SingingEngine = Literal["plus", "soulx"]
+
+
+class EngineSelection(BaseModel):
+    engine: SingingEngine
+
+
+def _check_engine(project, request):
+    if request.singing_engine and request.singing_engine != project.get("singing_engine", "plus"):
+        raise HTTPException(status_code=409, detail="此工作区的歌声引擎已切换，请刷新页面后重试。")
+    if project.get("singing_engine") == "soulx" and not model_assets.soulx_model_ready():
+        raise HTTPException(status_code=409, detail="请在设置中补齐 SoulX-Singer 权重，或切回 Plus。")
+
+
 class PreviewRequest(BaseModel):
+    singing_engine: SingingEngine | None = None
     index: int = Field(ge=0)
     lyrics: str = Field(min_length=1, max_length=500)
     steps: int = Field(default=32, ge=8, le=64, multiple_of=4)
@@ -985,6 +1006,7 @@ class AlignedPreviewChunk(BaseModel):
 
 
 class AlignedPreviewRequest(BaseModel):
+    singing_engine: SingingEngine | None = None
     index: int = Field(ge=0)
     chunks: list[AlignedPreviewChunk] = Field(min_length=2, max_length=16)
     steps: int = Field(default=32, ge=8, le=64, multiple_of=4)
@@ -992,6 +1014,7 @@ class AlignedPreviewRequest(BaseModel):
 
 
 class GenerateRequest(BaseModel):
+    singing_engine: SingingEngine | None = None
     lines: list[LineEdit]
     force_regenerate: bool = False
     steps: int = Field(default=32, ge=8, le=64, multiple_of=4)
@@ -1066,11 +1089,13 @@ class MidiLyricLineRequest(BaseModel):
 
 
 class MidiLinePreviewRequest(MidiLyricLineRequest):
+    singing_engine: SingingEngine | None = None
     steps: int = Field(default=32, ge=8, le=64, multiple_of=4)
     pitch_shift: int = Field(default=0, ge=-12, le=12)
 
 
 class MidiGenerateRequest(BaseModel):
+    singing_engine: SingingEngine | None = None
     force_regenerate: bool = False
     lyrics: list[str] | None = Field(default=None, min_length=1, max_length=100)
     lines: list[MidiLyricLineRequest] | None = Field(default=None, min_length=1, max_length=1000)
@@ -1116,6 +1141,7 @@ def health() -> dict[str, Any]:
     return {
         "online": True,
         "singing_model": workflow.SINGING_MODEL_NAME,
+        "singing_engines": {"plus": model_assets.plus_model_ready(), "soulx": model_assets.soulx_model_ready()},
         "device": workflow.DEVICE,
         "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
         "gpu_free_gib": free_memory,
@@ -1294,6 +1320,7 @@ def duplicate_workspace(project_id: str) -> dict[str, Any]:
         "title": f"{source_title[:100 - len(suffix)]}{suffix}",
         "created_at": created_at,
         "status": "ready",
+        "engine_outputs": {},
         "last_generation": None,
         "vocal_draft": None,
         "midi_vocal_source": None,
@@ -1707,6 +1734,7 @@ def _public_midi_project(project: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": project["id"],
         "status": project.get("status", "ready"),
+        "singing_engine": project.get("singing_engine", "plus"),
         "workflow_type": "midi",
         "title": project.get("title") or Path(project.get("midi_filename", "旋律 MIDI")).stem,
         "render_settings": take_cache.render_settings(project),
@@ -1962,7 +1990,13 @@ def _normalize_midi_lyric_lines(
 
 @app.post("/api/midi-projects/{project_id}/preview")
 def request_midi_line_preview(project_id: str, request: MidiLinePreviewRequest) -> dict[str, Any]:
+    with _FINAL_MIX_LOCK:
+        return _request_midi_line_preview_locked(project_id, request)
+
+
+def _request_midi_line_preview_locked(project_id: str, request: MidiLinePreviewRequest) -> dict[str, Any]:
     project = _load_project(project_id)
+    _check_engine(project, request)
     if project.get("workflow_type") != "midi":
         raise HTTPException(status_code=404, detail="找不到这个 MIDI 工程。")
     start, end = float(request.start), float(request.end)
@@ -2030,6 +2064,7 @@ def generate_midi_project(project_id: str, request: MidiGenerateRequest) -> dict
 
 def _generate_midi_project_locked(project_id: str, request: MidiGenerateRequest) -> dict[str, Any]:
     project = _load_project(project_id)
+    _check_engine(project, request)
     if project.get("workflow_type") != "midi":
         raise HTTPException(status_code=404, detail="找不到这个 MIDI 工程。")
     if project.get("status") != "ready":
@@ -2205,6 +2240,7 @@ def get_project(project_id: str) -> dict[str, Any]:
     last_generation = project.get("last_generation")
     return {
         "id": project["id"],
+        "singing_engine": project.get("singing_engine", "plus"),
         "status": project_row["status"] if project_row else project["status"],
         "title": project.get("title") or Path(project.get("original_path", "逐句改唱")).stem,
         "duration": project["duration"],
@@ -2254,6 +2290,63 @@ def get_project(project_id: str) -> dict[str, Any]:
         },
         "jobs": jobs,
     }
+
+
+_ENGINE_OUTPUT_FIELDS = (
+    "vocal_draft", "last_generation", "voice_conversion", "latest_previews",
+    "midi_line_previews", "midi_vocal_source", "midi_mix", "legacy_voice", "render_settings",
+)
+
+
+def _song_inputs(project):
+    # A/B comparisons share edits. Only restore a mix if its source is still current.
+    rows = [[row.get(key) for key in ("start", "end", "original", "edited", "voice_reference_index")]
+            for row in project.get("segments", [])]
+    draft = project.get("lrc_draft") or {}
+    payload = json.dumps(
+        [rows, project.get("selected_track_index"), project.get("midi_accompaniment"),
+         draft.get("lines") if draft.get("enabled") else None],
+        sort_keys=True, ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+@app.put("/api/projects/{project_id}/singing-engine")
+def select_singing_engine(project_id: str, request: EngineSelection) -> dict[str, Any]:
+    with _FINAL_MIX_LOCK:
+        project = _load_project(project_id)
+        if project.get("workflow_type") == "voice" or project.get("status") != "ready":
+            raise HTTPException(status_code=409, detail="请在已就绪的改唱或 MIDI 工作区切换歌声引擎。")
+        current = project.get("singing_engine", "plus")
+        if current != request.engine:
+            with _connect() as connection:
+                busy = connection.execute(
+                    "SELECT 1 FROM jobs WHERE project_id=? AND status IN ('queued','running') LIMIT 1",
+                    (project_id,),
+                ).fetchone()
+            if busy:
+                raise HTTPException(status_code=409, detail="请等当前工作区任务完成后再切换引擎。")
+            if request.engine == "soulx" and not model_assets.soulx_model_ready():
+                raise HTTPException(status_code=409, detail="请先在设置中安装 SoulX-Singer。")
+            if request.engine == "plus" and not model_assets.plus_model_ready():
+                raise HTTPException(status_code=409, detail="请先在设置中安装 YingMusic-Singer-Plus。")
+            take_cache.remember(project)
+            inputs = _song_inputs(project)
+            saved = project.setdefault("engine_outputs", {})
+            saved[current] = {
+                "inputs": inputs,
+                "outputs": {k: project.pop(k) for k in _ENGINE_OUTPUT_FIELDS if k in project},
+            }
+            previous = saved.pop(request.engine, {})
+            if previous.get("inputs") == inputs:
+                project.update(previous["outputs"])
+            elif previous:
+                project["render_settings"] = previous["outputs"].get("render_settings", {})
+            project["singing_engine"] = request.engine
+            _save_project(project)
+            _SCHEDULER.release_requested.set()
+            _SCHEDULER.wake()
+        return _public_midi_project(project) if project.get("workflow_type") == "midi" else get_project(project_id)
 
 
 @app.get("/api/projects/{project_id}/render-plan")
@@ -2560,7 +2653,13 @@ def generated_line_preview(project_id: str, index: int) -> FileResponse:
 
 @app.post("/api/projects/{project_id}/preview")
 def request_preview(project_id: str, request: PreviewRequest) -> dict[str, Any]:
+    with _FINAL_MIX_LOCK:
+        return _request_preview_locked(project_id, request)
+
+
+def _request_preview_locked(project_id: str, request: PreviewRequest) -> dict[str, Any]:
     project = _load_project(project_id)
+    _check_engine(project, request)
     if project.get("status") != "ready":
         raise HTTPException(status_code=409, detail="人声分离完成后才能试听。")
     if request.index >= len(project["segments"]):
@@ -2591,7 +2690,13 @@ def request_preview(project_id: str, request: PreviewRequest) -> dict[str, Any]:
 
 @app.post("/api/projects/{project_id}/preview-aligned")
 def request_aligned_preview(project_id: str, request: AlignedPreviewRequest) -> dict[str, Any]:
+    with _FINAL_MIX_LOCK:
+        return _request_aligned_preview_locked(project_id, request)
+
+
+def _request_aligned_preview_locked(project_id: str, request: AlignedPreviewRequest) -> dict[str, Any]:
     project = _load_project(project_id)
+    _check_engine(project, request)
     if project.get("status") != "ready":
         raise HTTPException(status_code=409, detail="人声分离完成后才能试听。")
     if request.index >= len(project["segments"]):
@@ -2645,6 +2750,7 @@ def _request_song_generation_locked(
     project_id: str, request: GenerateRequest
 ) -> dict[str, Any]:
     project = _load_project(project_id)
+    _check_engine(project, request)
     if project.get("status") != "ready":
         raise HTTPException(status_code=409, detail="人声分离完成后才能生成整曲。")
     if not request.lines:
@@ -2690,6 +2796,7 @@ def _request_song_generation_locked(
     reused = len(takes) - len(pending)
     manifest = {
         "run_id": run_id,
+        "singing_engine": project.get("singing_engine", "plus"),
         "reused_lines": reused,
         "steps": request.steps,
         "pitch_shift": request.pitch_shift,

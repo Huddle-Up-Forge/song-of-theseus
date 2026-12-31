@@ -173,6 +173,50 @@ class IncrementalRenderTests(unittest.TestCase):
         with self.assertRaises(workflow.WorkflowError):
             workflow._line_voice_reference(self.project, 0)
 
+    @patch.object(server.model_assets, "plus_model_ready", return_value=True)
+    @patch.object(server.model_assets, "soulx_model_ready", return_value=True)
+    def test_engine_round_trip_preserves_takes_and_checks_edits(self, soulx, plus):
+        url = self.url + "/singing-engine"
+        self.assertEqual(self.client.get(self.url).json()["singing_engine"], "plus")
+        first = self.client.put(url, json={"engine": "soulx"}).json()
+        self.assertEqual(first["singing_engine"], "soulx")
+        self.assertIsNone(first["vocal_draft"])
+        self.assertEqual(self.plan(), [])
+        self.assertEqual(self.client.post(self.url + "/preview", json={
+            "index": 1, "lyrics": "second", "singing_engine": "plus",
+        }).status_code, 409)
+        with patch.object(workflow, "_run_soulx_inference",
+                          return_value=np.full((RATE // 2, 2), 0.35, np.float32)) as infer:
+            self.submit(self.url + "/preview", {"index": 1, "lyrics": "second", "steps": 64})
+            self.assertEqual(infer.call_args.kwargs["reference_text"], "second")
+            self.assertEqual(self.plan(), [1])
+            new = self.generate(2, singing_engine="soulx")
+            self.assertEqual(infer.call_count, 3)
+        self.infer.assert_not_called()
+        previous = self.client.put(url, json={"engine": "plus"}).json()
+        self.assertEqual(previous["vocal_draft"]["run_id"], "legacy")
+        self.assertFalse(previous["latest_previews"])
+        self.assertEqual(self.plan(), [0, 1, 2])
+        restored = self.client.put(url, json={"engine": "soulx"}).json()
+        self.assertEqual(restored["vocal_draft"]["run_id"], new["vocal_draft"]["run_id"])
+        self.assertEqual(self.client.get(self.url + "/lines/1/preview/generated").status_code, 200)
+        self.words[1] = "changed"
+        self.client.put(self.url + "/draft", json={"lyrics": self.words})
+        changed = self.client.put(url, json={"engine": "plus"}).json()
+        self.assertIsNone(changed["vocal_draft"])
+        self.assertEqual(self.plan(), [0, 2])
+
+    def test_switch_rejects_uninstalled_engine_and_pending_jobs(self):
+        url = self.url + "/singing-engine"
+        with patch.object(server.model_assets, "soulx_model_ready", return_value=False):
+            self.assertEqual(self.client.put(url, json={"engine": "soulx"}).status_code, 409)
+        self.assertEqual(self.client.put(url, json={"engine": "other"}).status_code, 422)
+        with patch.object(server.model_assets, "soulx_model_ready", return_value=True):
+            job = server._create_job(self.id, "generate_song", {}, queueable=False, label="pending")
+            self.assertEqual(self.client.put(url, json={"engine": "soulx"}).status_code, 409)
+            server._update_job(job, status="canceled")
+        self.assertEqual(self.client.get(self.url).json()["singing_engine"], "plus")
+
     def test_midi_preview_and_edit_reuse(self):
         rows = [{"index": i, "start": float(i), "end": float(i + 1), "lyrics": text}
                 for i, text in enumerate(self.words)]
@@ -198,6 +242,22 @@ class IncrementalRenderTests(unittest.TestCase):
             self.assertEqual(self.client.get(self.url + "/assets/midi-vocals").status_code, 200)
             ranges = server._conversion_ranges(server._load_project(self.id))
             self.assertEqual(ranges, [[0, RATE], [RATE, 2 * RATE], [2 * RATE, 3 * RATE]])
+            with patch.object(server.model_assets, "soulx_model_ready", return_value=True), \
+                    patch.object(server.model_assets, "plus_model_ready", return_value=True), \
+                    patch.object(workflow, "_run_soulx_inference",
+                                 return_value=np.full((RATE, 2), 0.2, np.float32)) as soulx:
+                change = self.url + "/singing-engine"
+                selected = self.client.put(change, json={"engine": "soulx"}).json()
+                self.assertEqual(selected["singing_engine"], "soulx")
+                self.assertIsNone(selected["last_generation"])
+                self.submit(url + "/preview", {**rows[1], "singing_engine": "soulx"})
+                self.submit(url + "/generate", {"lines": rows, "singing_engine": "soulx"})
+                self.assertEqual(soulx.call_count, 3)
+                self.assertIn("notes", soulx.call_args.kwargs)
+                self.assertEqual(self.infer.call_count, 4)
+                old = self.client.put(change, json={"engine": "plus"}).json()
+                self.assertIsNotNone(old["last_generation"])
+                self.assertEqual(self.client.get(self.url + "/assets/midi-vocals").status_code, 200)
 
     def test_conversion_uses_rendered_ranges_and_can_switch_to_fixed(self):
         saved = self.generate(0)

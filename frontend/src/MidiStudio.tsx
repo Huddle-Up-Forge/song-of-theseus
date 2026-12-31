@@ -8,6 +8,8 @@ import VoiceConversionPanel from './VoiceConversionPanel';
 import AudioPlayer from './AudioPlayer';
 import type { Job, MidiLyricLine, MidiLyricLinePayload, MidiNote, MidiProject, MidiSection } from './types';
 import { FlowGuide, FlowNext, MixSource, RenderRequired, StudioFlow, useStudioFlow } from './StudioFlow';
+import { EnginePicker } from './EnginePicker';
+import type { SetupModels, SingingEngine } from './types';
 
 const LAST_MIDI_PROJECT = 'yingstudio:last-midi-project';
 const MIDI_DRAFT_PREFIX = 'yingstudio:midi-lyrics:';
@@ -291,12 +293,14 @@ function MidiNoteRoll({ section, progress, playing }: { section: MidiSection; pr
 }
 
 type Props = {
+  setup: SetupModels | null;
+  onSetup: () => void;
   onOpenVoiceManager: () => void;
   voiceRefresh: number;
   initialProjectId: string | null;
 };
 
-export default function MidiStudio({ onOpenVoiceManager, voiceRefresh, initialProjectId }: Props) {
+export default function MidiStudio({ setup, onSetup, onOpenVoiceManager, voiceRefresh, initialProjectId }: Props) {
   const [project, setProject] = useState<MidiProject | null>(null);
   const flow = useStudioFlow(project);
   const ready = Boolean(project?.last_generation && !project.legacy_voice);
@@ -312,6 +316,7 @@ export default function MidiStudio({ onOpenVoiceManager, voiceRefresh, initialPr
   const [pitchShift, setPitchShift] = useState(0);
   const [loading, setLoading] = useState(true);
   const [trackSaving, setTrackSaving] = useState(false);
+  const [switching, setSwitching] = useState(false);
   const [mixVolume, setMixVolume] = useState(100);
   const [mixSaving, setMixSaving] = useState(false);
   const backingInput = useRef<HTMLInputElement>(null);
@@ -538,7 +543,7 @@ export default function MidiStudio({ onOpenVoiceManager, voiceRefresh, initialPr
     setLrcTimingDrafts({});
     setSteps(project?.render_settings?.steps ?? 32);
     setPitchShift(project?.render_settings?.pitch_shift ?? 0);
-  }, [project?.id]);
+  }, [project?.id, project?.singing_engine]);
 
   const newProject = () => {
     audition.stop();
@@ -734,7 +739,7 @@ export default function MidiStudio({ onOpenVoiceManager, voiceRefresh, initialPr
         start: section.start,
         end: section.end,
         lyrics: line.edited,
-      }, steps, pitchShift);
+      }, steps, pitchShift, project.singing_engine);
       const queued: Job = {
         id: result.job_id,
         project_id: project.id,
@@ -790,6 +795,7 @@ export default function MidiStudio({ onOpenVoiceManager, voiceRefresh, initialPr
           steps,
           pitchShift,
           forceRegenerate,
+          project.singing_engine,
         );
         const queued: Job = {
           id: result.job_id,
@@ -827,6 +833,7 @@ export default function MidiStudio({ onOpenVoiceManager, voiceRefresh, initialPr
         steps,
         pitchShift,
         forceRegenerate,
+        project.singing_engine,
       );
       const queued: Job = {
         id: result.job_id,
@@ -862,7 +869,26 @@ export default function MidiStudio({ onOpenVoiceManager, voiceRefresh, initialPr
   const isBusy = activeJob?.kind === 'midi_generate_song' && (activeJob.status === 'queued' || activeJob.status === 'running');
   const isPreviewBusy = activeJob?.kind === 'midi_preview' && (activeJob.status === 'queued' || activeJob.status === 'running');
   const isVoiceBusy = activeJob?.kind === 'voice_conversion' && ['queued', 'running'].includes(activeJob.status);
-  const isAnyInferenceBusy = isBusy || isPreviewBusy || isVoiceBusy || mixSaving;
+  const isAnyInferenceBusy = switching || isBusy || isPreviewBusy || isVoiceBusy || mixSaving;
+
+  const switchEngine = async (engine: SingingEngine) => {
+    if (!project || isAnyInferenceBusy || trackSaving) return;
+    audition.stop();
+    setSwitching(true);
+    setError('');
+    try {
+      await api.saveMidiDraft(project.id, project.segments.map(s => s.edited), lrcSource, lrcLines, useLrcLyrics);
+      const next = await api.selectEngine(project, engine);
+      setProject(current => current?.id === next.id ? { ...next, segments: current.segments } : current);
+      setActiveJob(null);
+      setLinePreviewUrls({});
+      flow.go('edit');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '切换歌声引擎失败。');
+    } finally {
+      setSwitching(false);
+    }
+  };
   const melodicTracks = project?.tracks.filter((track) => !track.is_drum && track.note_count > 0) || [];
   const filledSections = useLrcLyrics
     ? lrcLines.filter((line) => line.edited.trim()).length
@@ -910,6 +936,8 @@ export default function MidiStudio({ onOpenVoiceManager, voiceRefresh, initialPr
 
           {(isBusy || isPreviewBusy) && <section className="panel midi-job-banner"><div className="waiting-icon"><LoaderCircle className="spin" size={20} /></div><div><b>{activeJob?.label || 'MIDI 歌声生成中'}</b><p>{isPreviewBusy ? '逐句试听使用当前统一歌手；GPU 单路运行。' : 'GPU 单路顺序处理，期间所有句子都会沿用当前歌手。'}</p></div><div className="midi-job-progress"><b>{Math.round((activeJob?.progress || 0) * 100)}%</b><span><i style={{ width: `${Math.max(3, (activeJob?.progress || 0) * 100)}%` }} /></span></div><button className="button button-danger" onClick={() => void cancel()}><Square size={13} fill="currentColor" />停止</button></section>}
 
+          <EnginePicker midi current={project.singing_engine} setup={setup} onSetup={onSetup}
+            busy={isAnyInferenceBusy || trackSaving} switching={switching} onSelect={switchEngine} />
           <StudioFlow flow={flow} mode="midi" ready={ready} mixed={Boolean(project.mixed && ready)}
             voice={project.voice_conversion?.voice_name} onLeaveEdit={audition.stop}
             count={useLrcLyrics ? lrcLines.length : project.segments.filter(section => section.has_notes).length} />

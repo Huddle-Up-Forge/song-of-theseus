@@ -21,6 +21,7 @@ einops
 onnxruntime
 jieba
 pypinyin
+psutil
 cn2an
 pyopenjtalk
 pykakasi

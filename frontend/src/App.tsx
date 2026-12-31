@@ -6,7 +6,8 @@ import {
   Settings2,
 } from 'lucide-react';
 import { api, uploadProject, watchJob } from './api';
-import type { Health, Job, Project, SetupModels, SetupModel, WorkspaceSummary } from './types';
+import type { Health, SingingEngine, Job, Project, SetupModels, SetupModel, WorkspaceSummary } from './types';
+import { EnginePicker } from './EnginePicker';
 import { FlowGuide, FlowNext, MixSource, RenderRequired, StudioFlow, useStudioFlow } from './StudioFlow';
 import MidiStudio from './MidiStudio';
 import AudioPlayer from './AudioPlayer';
@@ -210,6 +211,7 @@ function App() {
   const [previewJobs, setPreviewJobs] = useState<Record<number, Job>>({});
   const [timingDrafts, setTimingDrafts] = useState<Record<string, string>>({});
   const [timingSaving, setTimingSaving] = useState(false);
+  const [switching, setSwitching] = useState(false);
   const [lineMutationSaving, setLineMutationSaving] = useState(false);
   const [showAddLine, setShowAddLine] = useState(false);
   const [newLineText, setNewLineText] = useState('');
@@ -630,7 +632,7 @@ function App() {
     setNormalizeVocals(settings?.normalize_vocals ?? true);
     setTargetVocalLufs(settings?.target_lufs ?? -18);
     setDenoiseStrength(settings?.denoise_strength ?? 0);
-  }, [project?.id]);
+  }, [project?.id, project?.singing_engine]);
 
   useEffect(() => {
     const saveOnPageHide = () => {
@@ -664,8 +666,29 @@ function App() {
   const vocalPostprocessBusy = activeJob?.kind === 'postprocess_vocals' && (activeJob.status === 'queued' || activeJob.status === 'running');
   const voiceConversionBusy = activeJob?.kind === 'voice_conversion' && (activeJob.status === 'queued' || activeJob.status === 'running');
   const previewBusy = Object.values(previewJobs).some((job) => job.status === 'queued' || job.status === 'running');
-  const timingLocked = timingSaving || project?.status !== 'ready' || generationBusy || vocalPostprocessBusy || voiceConversionBusy || vocalMixBusy || previewBusy;
+  const timingLocked = switching || timingSaving || project?.status !== 'ready' || generationBusy || vocalPostprocessBusy || voiceConversionBusy || vocalMixBusy || previewBusy;
   const renderLocked = timingLocked || lineMutationSaving || draftSaveStatus === 'error';
+
+  const switchEngine = async (engine: SingingEngine) => {
+    if (!project || renderLocked) return;
+    setSwitching(true);
+    setError('');
+    try {
+      await saveLyricsQueue();
+      const next = await api.selectEngine(project, engine);
+      setComparison(null);
+      setActiveJob(null);
+      setPreviewJobs({});
+      setReusable(null);
+      setProject(current => current?.id === next.id ? { ...next, segments: current.segments } : current);
+      flow.go('edit');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '切换歌声引擎失败。');
+      void refreshSetupModels().catch(() => undefined);
+    } finally {
+      setSwitching(false);
+    }
+  };
   const pendingCount = reusable ? Math.max(0, renderCount - reusable.size) : null;
 
   useEffect(() => {
@@ -678,7 +701,7 @@ function App() {
         .catch(() => { if (live) setReusable(null); });
     }, 180);
     return () => { live = false; window.clearTimeout(timer); };
-  }, [project?.id, project?.status, project?.segments, steps, pitchShift, draftSaveStatus, generationBusy, previewBusy, timingSaving]);
+  }, [project?.id, project?.singing_engine, project?.status, project?.segments, steps, pitchShift, draftSaveStatus, generationBusy, previewBusy, timingSaving]);
 
   const startNewProject = () => {
     setShowHome(false);
@@ -998,7 +1021,7 @@ function App() {
     setSelectedIndex(index);
     try {
       await saveLyricsQueue();
-      const result = await api.preview(project.id, index, line.edited, steps, pitchShift);
+      const result = await api.preview(project.id, index, line.edited, steps, pitchShift, project.singing_engine);
       setPreviewJobs((current) => ({ ...current, [index]: { id: result.job_id, project_id: project.id, parent_id: null, kind: 'preview', status: 'queued', progress: 0, label: '进入试听队列', error: null, result: null, created_at: new Date().toISOString(), updated_at: new Date().toISOString() } }));
       setComparison({ index, mode: 'generated', src: '', autoPlay: true });
       connectJob(result.job_id, project.id, index);
@@ -1026,6 +1049,7 @@ function App() {
         targetVocalLufs,
         denoiseStrength,
         forceRegenerate,
+        project.singing_engine,
       );
       setProject((current) => current?.id === project.id
         ? { ...current, vocal_draft: null, last_generation: null, voice_conversion: null }
@@ -1179,7 +1203,7 @@ function App() {
         </header>
 
         <div className="content-wrap">
-          {showHome ? <WorkspaceHome workspaces={workspaces} loading={workspacesLoading} error={workspacesError} onRefresh={() => void refreshWorkspaces()} onNewRewrite={startNewProject} onNewMidi={startNewMidiProject} onNewVoice={startNewVoiceProject} onOpen={openWorkspace} onRename={(item) => void renameWorkspace(item)} onDuplicate={(item) => void duplicateWorkspace(item.id)} duplicatingId={duplicatingWorkspaceId} onDelete={(item) => void deleteWorkspace(item)} /> : workspace === 'voice' ? <VoiceStudio initialProjectId={initialVoiceProjectId} voiceRefresh={voiceRefresh} onManage={() => setShowVoiceManager(true)} onCreated={setInitialVoiceProjectId} /> : workspace === 'midi' ? <MidiStudio onOpenVoiceManager={() => setShowVoiceManager(true)} voiceRefresh={voiceRefresh} initialProjectId={initialMidiProjectId} /> : <>
+          {showHome ? <WorkspaceHome workspaces={workspaces} loading={workspacesLoading} error={workspacesError} onRefresh={() => void refreshWorkspaces()} onNewRewrite={startNewProject} onNewMidi={startNewMidiProject} onNewVoice={startNewVoiceProject} onOpen={openWorkspace} onRename={(item) => void renameWorkspace(item)} onDuplicate={(item) => void duplicateWorkspace(item.id)} duplicatingId={duplicatingWorkspaceId} onDelete={(item) => void deleteWorkspace(item)} /> : workspace === 'voice' ? <VoiceStudio initialProjectId={initialVoiceProjectId} voiceRefresh={voiceRefresh} onManage={() => setShowVoiceManager(true)} onCreated={setInitialVoiceProjectId} /> : workspace === 'midi' ? <MidiStudio setup={setupModels} onSetup={openSettings} onOpenVoiceManager={() => setShowVoiceManager(true)} voiceRefresh={voiceRefresh} initialProjectId={initialMidiProjectId} /> : <>
           {(!project || project.status === 'failed') && <section className="page-hero">
             <div>
               <div className="eyebrow"><span className="eyebrow-line" />SING IT YOUR WAY <span className="eyebrow-mono">/ 逐句重构</span></div>
@@ -1236,6 +1260,8 @@ function App() {
                 <section className="panel waiting-panel"><div className="waiting-icon"><LoaderCircle size={22} className="spin" /></div><div><b>正在准备音轨</b><p>{activeJob?.label || '任务已进入本地队列，页面仍可继续浏览。'}</p></div><JobMeter job={activeJob} /></section>
               ) : (
                 <>
+                  <EnginePicker current={project.singing_engine} setup={setupModels} onSetup={openSettings}
+                    busy={renderLocked} switching={switching} onSelect={switchEngine} />
                   <StudioFlow mode="rewrite" flow={flow} count={project.segments.length} ready={canContinue && hasVocalDraft}
                     voice={project.voice_conversion?.voice_name} mixed={hasGeneratedSong} />
                   {project.legacy_voice && <div className="studio-notice">此工程曾用外部歌手生成。旧成品仍可下载，重新生成将使用原曲人声。</div>}
@@ -1418,18 +1444,21 @@ function App() {
                 const busy = model.status === 'downloading' || model.status === 'uploading' || setupActionId === model.id;
                 const uploading = model.status === 'uploading' || setupUploadProgress[model.id] !== undefined;
                 const progress = uploading ? setupUploadProgress[model.id] ?? model.progress * 100 : model.progress * 100;
-                const accepted = model.id === 'singing' ? '.zip,.safetensors' : model.id === 'demucs' ? '.zip,.th' : '.zip';
+                const accepted = model.id === 'singing' ? '.zip,.safetensors' : model.id === 'soulx' ? '.pt,.zip' : model.id === 'demucs' ? '.zip,.th' : '.zip';
                 const uploadHint = model.id === 'singing'
                   ? '可上传完整 model.safetensors，或包含它的 ZIP。'
+                  : model.id === 'soulx'
+                    ? '可上传官方 model.pt、rmvpe.pt 或两者的 ZIP。点击下载可补齐余下文件与独立依赖。'
                   : model.id === 'demucs'
                     ? '上传 htdemucs 检查点文件，或包含该文件的 ZIP。'
                     : 'ZIP 需包含 model.bin、config.json、tokenizer.json、vocabulary.json 和 preprocessor_config.json。';
                 return <article className={`setup-model-card ${model.ready ? 'setup-model-ready' : ''}`} key={model.id}>
-                  <div className="setup-model-icon">{model.id === 'singing' ? <AudioLines size={18} /> : model.id === 'demucs' ? <Headphones size={18} /> : <FileText size={18} />}</div>
+                  <div className="setup-model-icon">{model.id === 'singing' || model.id === 'soulx' ? <AudioLines size={18} /> : model.id === 'demucs' ? <Headphones size={18} /> : <FileText size={18} />}</div>
                   <div className="setup-model-main">
                     <div className="setup-model-heading"><div><b>{model.name}</b><span>{model.description}</span></div><i className={model.ready ? 'ready' : busy ? 'busy' : ''}>{model.ready ? '已就绪' : busy ? (uploading ? '正在接收' : '正在下载') : model.status === 'failed' ? '需重试' : '待安装'}</i></div>
                     {!model.ready && <div className="setup-model-progress"><span style={{ width: `${busy ? Math.max(3, progress) : 0}%` }} /></div>}
                     {busy && <small className="setup-model-message">{uploading ? `上传进度 ${Math.round(progress)}%` : model.message || `下载进度 ${Math.round(progress)}%`}</small>}
+                    {!busy && !model.ready && model.message && <small className="setup-model-message">{model.message}</small>}
                     {model.error && !busy && <small className="setup-model-error">{model.error}</small>}
                     <div className="setup-model-meta"><span>{model.size}</span><span>安装到 <code>{model.path}</code></span><a href={model.source_url} target="_blank" rel="noreferrer">官方来源 <ChevronRight size={11} /></a></div>
                     <div className="setup-model-actions">

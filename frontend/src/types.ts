@@ -24,7 +24,10 @@ export type Job = {
   updated_at: string;
 };
 
+export type SingingEngine = 'plus' | 'soulx';
+
 export type Project = {
+  singing_engine: SingingEngine;
   render_settings?: {
     steps?: number; pitch_shift?: number; normalize_vocals?: boolean; target_lufs?: number;
     denoise_strength?: number; accompaniment_volume_percent?: number; suggested_accompaniment_volume_percent?: number;
@@ -133,6 +136,7 @@ export type MidiSection = {
 };
 
 export type MidiProject = {
+  singing_engine: SingingEngine;
   render_settings?: Project['render_settings'];
   phrase_count?: number;
   id: string;
@@ -180,7 +184,7 @@ export type Health = {
 };
 
 export type SetupModel = {
-  id: 'singing' | 'demucs' | 'whisper';
+  id: 'singing' | 'soulx' | 'demucs' | 'whisper';
   name: string;
   description: string;
   size: string;

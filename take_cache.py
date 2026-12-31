@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 import model_assets
+import soulx_assets
 
 
 def _source(path: str | None) -> tuple:
@@ -45,8 +46,11 @@ def key(project: dict, segment: dict, lyrics: str, steps: int, pitch_shift: int)
     else:
         prompt = ["source", _source(project.get("source_prompt_path") or project.get("prompt_path")),
                   project.get("source_prompt_text") or project.get("prompt_text")]
+    revision = model_assets.PLUS_REVISION
+    if project.get("singing_engine") == "soulx":
+        revision = ["soulx-v1", soulx_assets.REVISION, soulx_assets.SOURCE, soulx_assets.PREPROCESS]
     inputs = [
-        "take-v1", model_assets.PLUS_REVISION, midi, guide, project.get("selected_track_index") if midi else None,
+        "take-v1", revision, midi, guide, project.get("selected_track_index") if midi else None,
         float(segment["start"]), float(segment["end"]), lyrics.strip(), steps, pitch_shift, prompt,
     ]
     return hashlib.sha256(json.dumps(inputs, sort_keys=True, ensure_ascii=False).encode()).hexdigest()

@@ -1,4 +1,4 @@
-import type { Health, Job, MidiLyricLine, MidiLyricLinePayload, MidiProject, Project, SetupModels, VoiceModel, VoiceProject, VoiceSetup, WorkspaceSummary } from './types';
+import type { Health, SingingEngine, Job, MidiLyricLine, MidiLyricLinePayload, MidiProject, Project, SetupModels, VoiceModel, VoiceProject, VoiceSetup, WorkspaceSummary } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
@@ -66,6 +66,10 @@ export const api = {
   }),
   health: () => request<Health>('/api/health'),
   setupModels: () => request<SetupModels>('/api/setup/models'),
+  selectEngine: <T extends Project | MidiProject>(project: T, engine: SingingEngine) =>
+    request<T>(`/api/projects/${project.id}/singing-engine`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ engine }),
+    }),
   downloadModel: (id: string) => request<SetupModels>(`/api/setup/models/${id}/download`, { method: 'POST' }),
   uploadModel: (id: string, file: File, onProgress: (percent: number) => void) =>
     new Promise<SetupModels>((resolve, reject) => {
@@ -127,23 +131,23 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ track_index: trackIndex }),
     }),
-  generateMidi: (id: string, lyrics: string[], steps: number, pitchShift: number, forceRegenerate = false) =>
+  generateMidi: (id: string, lyrics: string[], steps: number, pitchShift: number, forceRegenerate = false, engine?: SingingEngine) =>
     request<{ job_id: string; status: string }>(`/api/midi-projects/${id}/generate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ lyrics, steps, pitch_shift: pitchShift, force_regenerate: forceRegenerate }),
+      body: JSON.stringify({ lyrics, steps, pitch_shift: pitchShift, singing_engine: engine, force_regenerate: forceRegenerate }),
     }),
-  generateMidiLines: (id: string, lines: MidiLyricLinePayload[], steps: number, pitchShift: number, forceRegenerate = false) =>
+  generateMidiLines: (id: string, lines: MidiLyricLinePayload[], steps: number, pitchShift: number, forceRegenerate = false, engine?: SingingEngine) =>
     request<{ job_id: string; status: string }>(`/api/midi-projects/${id}/generate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ lines, steps, pitch_shift: pitchShift, force_regenerate: forceRegenerate }),
+      body: JSON.stringify({ lines, steps, pitch_shift: pitchShift, singing_engine: engine, force_regenerate: forceRegenerate }),
     }),
-  previewMidiLine: (id: string, line: MidiLyricLinePayload, steps: number, pitchShift: number) =>
+  previewMidiLine: (id: string, line: MidiLyricLinePayload, steps: number, pitchShift: number, engine?: SingingEngine) =>
     request<{ job_id: string; status: string }>(`/api/midi-projects/${id}/preview`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...line, steps, pitch_shift: pitchShift }),
+      body: JSON.stringify({ ...line, steps, pitch_shift: pitchShift, singing_engine: engine }),
     }),
   updateTimings: (id: string, starts: number[], ends: number[]) =>
     request<{ starts: number[]; ends: number[]; changed_indices?: number[]; invalidated_preview_indices: number[]; final_invalidated: boolean }>(`/api/projects/${id}/timings`, {
@@ -157,19 +161,19 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ lines }),
     }),
-  preview: (id: string, index: number, lyrics: string, steps: number, pitchShift: number) =>
+  preview: (id: string, index: number, lyrics: string, steps: number, pitchShift: number, engine?: SingingEngine) =>
     request<{ job_id: string; status: string }>(`/api/projects/${id}/preview`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ index, lyrics, steps, pitch_shift: pitchShift }),
+      body: JSON.stringify({ index, lyrics, steps, pitch_shift: pitchShift, singing_engine: engine }),
     }),
   renderPlan: (id: string, steps: number, pitchShift: number) =>
     request<{ reusable: number[] }>(`/api/projects/${id}/render-plan?steps=${steps}&pitch_shift=${pitchShift}`),
-  generate: (id: string, lines: { index: number; text: string }[], steps: number, pitchShift: number, accompanimentVolumePercent: number, normalizeVocals: boolean, targetLufs: number, denoiseStrength: number, forceRegenerate = false) =>
+  generate: (id: string, lines: { index: number; text: string }[], steps: number, pitchShift: number, accompanimentVolumePercent: number, normalizeVocals: boolean, targetLufs: number, denoiseStrength: number, forceRegenerate = false, engine?: SingingEngine) =>
     request<{ job_id: string; status: string; changed_lines: number; reused_lines: number; total_lines: number }>(`/api/projects/${id}/generate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ lines, steps, pitch_shift: pitchShift, accompaniment_volume_percent: accompanimentVolumePercent, normalize_vocals: normalizeVocals, target_lufs: targetLufs, denoise_strength: denoiseStrength, force_regenerate: forceRegenerate }),
+      body: JSON.stringify({ lines, steps, pitch_shift: pitchShift, singing_engine: engine, accompaniment_volume_percent: accompanimentVolumePercent, normalize_vocals: normalizeVocals, target_lufs: targetLufs, denoise_strength: denoiseStrength, force_regenerate: forceRegenerate }),
     }),
   postprocessVocalDraft: (id: string, normalizeVocals: boolean, targetLufs: number, denoiseStrength: number) =>
     request<{ job_id: string; status: string }>(`/api/projects/${id}/vocal-draft/postprocess`, {

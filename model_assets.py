@@ -12,6 +12,8 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
+import soulx_assets
+
 
 ROOT = Path(__file__).resolve().parent
 DATA_ROOT = Path(os.environ.get("YINGSTUDIO_DATA_ROOT", ROOT / "outputs")).expanduser().resolve()
@@ -22,6 +24,7 @@ PLUS_ROOT = Path(
     os.environ.get("YINGMUSIC_PLUS_ROOT", ROOT.parent / "YingMusic-Singer-Plus")
 ).expanduser().resolve()
 PLUS_MODEL_DIR = MODEL_ROOT / "YingMusic-Singer-Plus"
+SOULX_DIR = MODEL_ROOT / "SoulX-Singer"
 WHISPER_MODEL_DIR = MODEL_ROOT / "faster-whisper-large-v3"
 PLUS_REPO_ID = "ASLP-lab/YingMusic-Singer-Plus"
 PLUS_REVISION = "9b3f444f2bccd77fbc03e32eb7c334fc96040b8d"
@@ -53,6 +56,13 @@ MODEL_INFO: dict[str, dict[str, Any]] = {
         "size": "约 2.9 GB",
         "source_url": f"https://huggingface.co/{PLUS_REPO_ID}/tree/{PLUS_REVISION}",
         "path": str(PLUS_MODEL_DIR),
+    },
+    "soulx": {
+        "name": "SoulX-Singer",
+        "description": "可选歌声引擎 · 原唱音高跟随与 MIDI 乐谱演唱",
+        "size": "约 3.0 GB",
+        "source_url": f"https://huggingface.co/Soul-AILab/SoulX-Singer/tree/{soulx_assets.REVISION}",
+        "path": str(SOULX_DIR),
     },
     "demucs": {
         "name": "htdemucs",
@@ -155,9 +165,14 @@ def active_whisper_model() -> str:
     return "large-v3"
 
 
+def soulx_model_ready() -> bool:
+    return soulx_assets.ready(SOULX_DIR)
+
+
 def _ready(asset_id: str) -> bool:
     return {
         "singing": plus_model_ready,
+        "soulx": soulx_model_ready,
         "demucs": demucs_model_ready,
         "whisper": whisper_model_ready,
     }[asset_id]()
@@ -195,8 +210,8 @@ def setup_state() -> dict[str, Any]:
                 }
             )
     return {
-        "ready": all(item["ready"] for item in models),
-        "core_ready": all(item["ready"] for item in models if item["id"] != "whisper"),
+        "ready": all(item["ready"] for item in models if item["id"] != "soulx"),
+        "core_ready": all(item["ready"] for item in models if item["id"] in {"singing", "demucs"}),
         "data_root": str(DATA_ROOT),
         "model_root": str(MODEL_ROOT),
         "models": models,
@@ -272,6 +287,8 @@ def _download_asset(asset_id: str) -> None:
                 )
             if not plus_model_ready():
                 raise RuntimeError("YingMusic-Singer-Plus 权重校验失败。")
+        elif asset_id == "soulx":
+            soulx_assets.install(SOULX_DIR, _download_file, _update)
         elif asset_id == "demucs":
             _download_file(
                 asset_id,
@@ -346,6 +363,7 @@ def start_download(asset_id: str) -> dict[str, Any]:
 
 def _extract_archive(asset_id: str, archive_path: Path, staging_dir: Path) -> list[Path]:
     allowed = {
+        "soulx": set(soulx_assets.WEIGHTS),
         "singing": {"model.safetensors", "config.json"},
         "whisper": {"model.bin", "config.json", "preprocessor_config.json", "tokenizer.json", "vocabulary.json"},
         "demucs": {DEMUCS_CHECKPOINT_NAME},
@@ -390,6 +408,8 @@ def install_uploaded_file(asset_id: str, filename: str, fileobj: BinaryIO) -> di
     if asset_id not in MODEL_INFO:
         raise ValueError("不支持的模型类型。")
     suffix = Path(filename or "").suffix.lower()
+    if asset_id == "soulx" and suffix not in {".zip", ".pt"}:
+        raise ValueError("请上传 SoulX-Singer 的 model.pt、rmvpe.pt 或包含它们的 ZIP。")
     if asset_id == "singing" and suffix not in {".zip", ".safetensors"}:
         raise ValueError("YingMusic-Singer-Plus 请上传 .safetensors 权重或包含 model.safetensors 的 ZIP。")
     if asset_id == "whisper" and suffix != ".zip":
@@ -406,7 +426,20 @@ def install_uploaded_file(asset_id: str, filename: str, fileobj: BinaryIO) -> di
         files = _extract_archive(asset_id, raw_path, staging) if suffix == ".zip" else [raw_path]
         by_name = {path.name: path for path in files}
 
-        if asset_id == "singing":
+        if asset_id == "soulx":
+            if suffix == ".pt":
+                by_name = {Path(filename).name: raw_path}
+            if not by_name:
+                raise ValueError("ZIP 中没有找到 model.pt 或 rmvpe.pt。")
+            for name, path in by_name.items():
+                if name not in soulx_assets.WEIGHTS or not soulx_assets.matches(path, soulx_assets.WEIGHTS[name][1]):
+                    raise ValueError(f"SoulX 权重文件名或 SHA-256 不匹配：{name}")
+            for name, path in by_name.items():
+                _atomic_copy(path, SOULX_DIR / name)
+            if not soulx_model_ready():
+                _update(asset_id, status="missing", progress=0, message="权重已保存，请继续上传或点下载补齐运行文件。")
+                return setup_state()
+        elif asset_id == "singing":
             weight = by_name.get("model.safetensors")
             if weight is None and suffix == ".safetensors":
                 weight = raw_path

@@ -26,7 +26,7 @@
 
 Song of Theseus 是一套以本機為優先的歌聲與歌詞編輯工作台。上傳歌曲後，可以逐句修改歌詞、調整句子時間、用 MIDI 旋律輔助填詞、試聽替換片段，並在本機合成整首歌曲。
 
-歌聲生成由 [YingMusic-Singer-Plus](https://github.com/ASLP-lab/YingMusic-Singer-Plus) 提供。本儲存庫包含網頁工作台及其串接程式碼；模型程式碼和權重需另行下載。本專案僅提供推理，不包含訓練工具。
+預設歌聲引擎為 [YingMusic-Singer-Plus](https://github.com/ASLP-lab/YingMusic-Singer-Plus)，也可選用 [SoulX-Singer](https://github.com/Soul-AILab/SoulX-Singer)。本儲存庫包含網頁工作台及其串接程式碼；模型程式碼和權重需另行下載。本專案僅提供推理，不包含訓練工具。
 
 <a id="features"></a>
 
@@ -41,7 +41,9 @@ Song of Theseus 是一套以本機為優先的歌聲與歌詞編輯工作台。�
 | 🎤 歌手音色轉換 | 改唱、MIDI 生成後轉換整軌人聲，或在獨立工作區上傳人聲，試聽後與伴奏合成。支援匯入 So-VITS-SVC 4.1 歌手模型。 |
 | 💾 本機工作區 | 在本機保存專案、歌詞草稿、換聲模型和工作歷史。 |
 
-**逐句編輯 → 生成人聲 → 歌手換聲（選用）→ 混音匯出**。YingMusic-Singer-Plus 負責重唱，目標歌手只在 So-VITS-SVC 中選擇。混音時可選基礎人聲或換聲結果，調整伴奏音量後匯出。曾選用外部 Plus 歌手的舊專案須先重新生成人聲，才能換聲或混音。
+**逐句編輯 → 生成人聲 → 歌手換聲（選用）→ 混音匯出**。Plus 或 SoulX-Singer 負責重唱，目標歌手只在 So-VITS-SVC 中選擇。混音時可選基礎人聲或換聲結果，調整伴奏音量後匯出。曾選用外部 Plus 歌手的舊專案須先重新生成人聲，才能換聲或混音。
+
+在 **设置与模型**（設定與模型）安裝 SoulX-Singer（約 3 GB，需要 CUDA）。也可先上傳官方 `model.pt` 和 `rmvpe.pt` 或含兩者的 ZIP，再點選下載補齊執行檔案。在製作流程上方切換 **歌聲引擎**，每個工作區會記住選擇。兩套引擎共用歌詞與時間軸，各自快取唱句及成品。改唱時 SoulX 跟隨原唱音高，逐字時長由程式估算。MIDI 填詞直接使用音符和時值，建議選擇單音旋律軌。
 
 在左側開啟 **换声歌手库**（換聲歌手庫），安裝選用的執行環境和 ContentVec、RMVPE 公共權重。網路不通時可從頁面連結下載並手動上傳。直接選擇歌手的 `.pth` 權重和對應的 JSON 設定檔，或上傳包含兩者的 ZIP。支援 `vec768l12` 和 `vec256l9`，無需訓練資料集或 `train` 設定。改唱和 MIDI 換聲預設沿用生成時的分句，跳過句間空白。超過 12 秒的長句會在句內分段銜接。也可切換為固定 4、8 或 12 秒分段。GPU 佇列單路執行，轉換前釋放生成和分離模型，轉換結束後子程序結束並釋放顯示記憶體。自動模式顯示記憶體不足時可改用 CPU。左側 **人聲轉換** 可單獨上傳人聲和伴奏。MIDI 與獨立工作區的伴奏從檔案起點對齊，可調整音量後合成。
 
@@ -99,6 +101,7 @@ YingMusic-Singer-Plus、Whisper large-v3 和 Demucs 權重會在模型設定頁�
 感謝以下模型與工具的作者及維護者：
 
 - [YingMusic-Singer-Plus](https://github.com/ASLP-lab/YingMusic-Singer-Plus)，作者 Chunbo Hao、Junjie Zheng、Guobin Ma、Yuepeng Jiang、Huakang Chen、Wenjie Tian、Gongyu Chen、Zihao Chen 和 Lei Xie，為本專案提供改詞演唱與旋律保持能力。
+- [SoulX-Singer](https://github.com/Soul-AILab/SoulX-Singer)，由 Soul AI Lab 開發，提供原唱音高引導與 MIDI 樂譜演唱。參見[論文](https://arxiv.org/abs/2602.07803)。
 - [Demucs](https://github.com/facebookresearch/demucs)，用於 `htdemucs` 人聲與伴奏分離。
 - [Faster-Whisper](https://github.com/SYSTRAN/faster-whisper) 和 [Whisper large-v3](https://huggingface.co/openai/whisper-large-v3)，用於本機歌詞辨識。
 - YingMusic-Singer-Plus 上游另致謝 [F5-TTS](https://github.com/SWivid/F5-TTS)、[Stable Audio](https://github.com/Stability-AI/stable-audio-tools)、[SOME](https://github.com/openvpi/SOME)、[DiffRhythm](https://github.com/ASLP-lab/DiffRhythm)、[GTSinger](https://github.com/GTSinger/GTSinger) 和 [Emilia](https://github.com/open-mmlab/Emilia)。

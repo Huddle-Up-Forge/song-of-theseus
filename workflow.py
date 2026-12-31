@@ -21,6 +21,7 @@ from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parent
 import model_assets
+import soulx_engine
 
 PLUS_ROOT = model_assets.PLUS_ROOT
 PLUS_SITE_PACKAGES = PLUS_ROOT / ".venv" / "Lib" / "site-packages"
@@ -387,6 +388,7 @@ def _configure_plus_runtime() -> None:
 def _get_singer() -> Any:
     """Keep the checkpoint in RAM between jobs and move it to the GPU on demand."""
     global _singer, _singer_error, _singer_on_device
+    soulx_engine.release()
     if _singer is None:
         with _MODEL_LOCK:
             if _singer is None:
@@ -427,6 +429,7 @@ def _get_singer() -> Any:
 def release_singing_gpu(*, unload: bool = False) -> None:
     """Called by the single GPU worker before another engine needs CUDA."""
     global _singer, _singer_on_device, _singer_error
+    soulx_engine.release()
     with _MODEL_LOCK:
         if _singer is not None and _singer_on_device:
             if not unload:
@@ -450,6 +453,12 @@ def release_inference_gpu() -> None:
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def _run_soulx_inference(**kwargs) -> np.ndarray:
+    if not soulx_engine.running():
+        release_inference_gpu()
+    return soulx_engine.render(**kwargs)
 
 
 def _run_plus_inference(
@@ -935,40 +944,49 @@ def generate_midi_segment(
     midi_path = output_dir / f"melody_{index + 1:03d}.mid"
     _write_midi_section(project, index, midi_path, pitch_shift=pitch_shift)
 
-    # Plus accepts a melody audio guide rather than a MIDI path. Render the
-    # selected, pitch-shifted track as a clean sine guide; no accompaniment is
-    # introduced, and note starts/durations remain those of the original MIDI.
     import pretty_midi
 
     midi_clip = pretty_midi.PrettyMIDI(str(midi_path))
-    guide = midi_clip.synthesize(fs=MIDI_SAMPLE_RATE, wave=np.sin).astype(np.float32)
     target_length = max(1, round(duration * MIDI_SAMPLE_RATE))
-    if len(guide) > target_length:
-        guide = guide[:target_length]
-    elif len(guide) < target_length:
-        guide = np.pad(guide, (0, target_length - len(guide)))
-    guide_peak = float(np.max(np.abs(guide))) if len(guide) else 0.0
-    if guide_peak > 1e-6:
-        guide = guide * (0.7 / guide_peak)
-    guide_path = output_dir / f"melody_guide_{index + 1:03d}.wav"
-    sf.write(
-        guide_path,
-        np.repeat(guide[:, None], 2, axis=1),
-        MIDI_SAMPLE_RATE,
-        subtype="PCM_16",
-    )
-
-    progress(0.12, f"第 {index + 1} 段：Plus 使用 MIDI 音高引导生成（{steps} 步）")
     reference, reference_text = midi_reference(Path(project["session_dir"]))
-    result = _run_plus_inference(
-        project,
-        guide_path,
-        lyrics,
-        steps,
-        seed=20_250 + index,
-        ref_audio_path=reference,
-        ref_text=reference_text,
-    )
+    if project.get("singing_engine") == "soulx":
+        progress(0.12, f"第 {index + 1} 段：SoulX 使用 MIDI 音符与时值生成（{steps} 步）")
+        # The section was already transposed when written. Do not shift twice.
+        notes = [(n.start, n.end, n.pitch) for track in midi_clip.instruments for n in track.notes]
+        result = _run_soulx_inference(
+            reference=reference, reference_text=reference_text, lyrics=lyrics, steps=steps,
+            seed=20_250 + index, length=target_length, rate=MIDI_SAMPLE_RATE, notes=notes,
+        )
+    else:
+        # Plus accepts a melody audio guide rather than a MIDI path. Render the
+        # selected, pitch-shifted track as a clean sine guide; no accompaniment is
+        # introduced, and note starts/durations remain those of the original MIDI.
+        guide = midi_clip.synthesize(fs=MIDI_SAMPLE_RATE, wave=np.sin).astype(np.float32)
+        if len(guide) > target_length:
+            guide = guide[:target_length]
+        elif len(guide) < target_length:
+            guide = np.pad(guide, (0, target_length - len(guide)))
+        guide_peak = float(np.max(np.abs(guide))) if len(guide) else 0.0
+        if guide_peak > 1e-6:
+            guide = guide * (0.7 / guide_peak)
+        guide_path = output_dir / f"melody_guide_{index + 1:03d}.wav"
+        sf.write(
+            guide_path,
+            np.repeat(guide[:, None], 2, axis=1),
+            MIDI_SAMPLE_RATE,
+            subtype="PCM_16",
+        )
+
+        progress(0.12, f"第 {index + 1} 段：Plus 使用 MIDI 音高引导生成（{steps} 步）")
+        result = _run_plus_inference(
+            project,
+            guide_path,
+            lyrics,
+            steps,
+            seed=20_250 + index,
+            ref_audio_path=reference,
+            ref_text=reference_text,
+        )
     if len(result) > target_length:
         result = result[:target_length]
     elif len(result) < target_length:
@@ -1103,7 +1121,7 @@ def _generate_vocal_segment(
         melody_segment = vocals_file.read(target_length, dtype="float32", always_2d=True)
     if melody_segment.shape[0] < int(0.3 * DEMUCS_SAMPLE_RATE):
         raise WorkflowError(f"第 {index + 1} 句太短，请检查 LRC 时间戳。")
-    if pitch_shift:
+    if pitch_shift and project.get("singing_engine") != "soulx":
         guide = torch.from_numpy(melody_segment.T.copy())
         guide = torchaudio.functional.pitch_shift(
             guide,
@@ -1119,6 +1137,15 @@ def _generate_vocal_segment(
     # The melody guide can be pitch-shifted or chunked, so build the voice
     # reference from the unmodified full source line instead.
     ref_audio_path, ref_text = _line_voice_reference(project, index)
+
+    if project.get("singing_engine") == "soulx":
+        if progress:
+            progress(0.15, f"第 {index + 1} 句：SoulX 提取原唱音高并生成（{steps} 步）")
+        return _run_soulx_inference(
+            reference=ref_audio_path, reference_text=ref_text, lyrics=lyrics, steps=steps,
+            seed=2025 + index + seed_offset, length=target_length, rate=DEMUCS_SAMPLE_RATE,
+            guide=melody_path, pitch_shift=pitch_shift,
+        )
 
     if progress:
         progress(0.10, f"第 {index + 1} 句：准备 Plus 旋律和音色参考")
@@ -1202,6 +1229,8 @@ def generate_aligned_preview(
         accompaniment = music_file.read(target_length, dtype="float32", always_2d=True)
     preview = np.clip(accompaniment[: len(voice)] + voice[: len(accompaniment)], -1.0, 1.0)
     output = Path(project["session_dir"]) / "previews" / f"generated_line_{index + 1:04d}_aligned.wav"
+    if project.get("singing_engine") == "soulx":
+        output = output.with_name("soulx_" + output.name)
     output.parent.mkdir(parents=True, exist_ok=True)
     sf.write(output, preview, DEMUCS_SAMPLE_RATE, subtype="PCM_16")
     return output
@@ -1235,6 +1264,8 @@ def generate_preview(
 ) -> Path:
     directory = Path(project["session_dir"]) / "previews"
     dry_path = generate_line_chunk(project, index, lyrics, steps, directory, progress, pitch_shift)
+    if project.get("singing_engine") == "soulx":
+        dry_path = dry_path.replace(dry_path.with_name("soulx_" + dry_path.name))
     generated = np.load(dry_path, allow_pickle=False)
     segment = project["segments"][index]
     start = int(segment["start"] * DEMUCS_SAMPLE_RATE)

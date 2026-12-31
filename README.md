@@ -26,7 +26,7 @@
 
 Song of Theseus is a local-first workspace for rewriting sung lyrics while keeping the melody. Upload a song, edit lines one by one, use a MIDI melody as a guide, preview replacements, and render a complete track on your own machine.
 
-The singing backend is [YingMusic-Singer-Plus](https://github.com/ASLP-lab/YingMusic-Singer-Plus). This repository contains the web workbench and its integration; model code and checkpoints are downloaded separately. The project is for inference and does not include training tools.
+The default singing engine is [YingMusic-Singer-Plus](https://github.com/ASLP-lab/YingMusic-Singer-Plus). You can also install [SoulX-Singer](https://github.com/Soul-AILab/SoulX-Singer). This repository contains the web workbench and its integration; model code and checkpoints are downloaded separately. The project is for inference and does not include training tools.
 
 <a id="features"></a>
 
@@ -41,7 +41,9 @@ The singing backend is [YingMusic-Singer-Plus](https://github.com/ASLP-lab/YingM
 | 🎤 Voice conversion | Convert vocals from a rewrite, MIDI render, or standalone upload with a user-imported So-VITS-SVC 4.1 singer. Audition and mix with backing audio. |
 | 💾 Local workspaces | Keep projects, lyric drafts, So-VITS-SVC models, and job history on your computer. |
 
-**Edit lyrics → Render vocals → Change voice (optional) → Mix and export.** YingMusic-Singer-Plus generates the vocal stem. Pick a different singer only in So-VITS-SVC. In the final step, choose the base or converted vocal, set the backing level and export the mix. Older projects with an external Plus singer need a fresh vocal render before conversion or mixing.
+**Edit lyrics → Render vocals → Change voice (optional) → Mix and export.** Plus or SoulX-Singer generates the vocal stem. Pick a different singer only in So-VITS-SVC. In the final step, choose the base or converted vocal, set the backing level and export the mix. Older projects with an external Plus singer need a fresh vocal render before conversion or mixing.
+
+In **Settings & models**, install SoulX-Singer (about 3 GB, CUDA). You can also upload the official `model.pt` and `rmvpe.pt` separately or in a ZIP, then click Download to install the remaining runtime files. Use **Singing engine** above the workflow to switch per project. Each engine keeps its own takes and mixes. Edits are shared. SoulX follows the source pitch and estimates syllable boundaries in rewrite mode. MIDI mode reads note pitches and durations directly. Use a single melody track for best results.
 
 Open **换声歌手库** (voice library) in the sidebar to install the optional runtime and ContentVec/RMVPE assets. Select the singer’s `.pth` weights and matching JSON configuration directly, or import a ZIP containing both. No training dataset or `train` section is needed. Conversion supports `vec768l12` and `vec256l9` models. Voice conversion uses the rendered phrase boundaries for rewrites and MIDI by default. It skips gaps and splits phrases longer than 12 seconds into overlapping windows. Fixed 4, 8 and 12 second windows remain available. The GPU queue runs one task at a time, releases singing and separation models before conversion, and frees conversion memory when the child process exits. Automatic mode can fall back to CPU when VRAM is low or exhausted. Open **Voice conversion** for standalone vocal and backing uploads. MIDI and standalone backing audio starts at time zero and can be mixed at an adjustable level.
 
@@ -99,6 +101,7 @@ YingMusic-Singer-Plus, Whisper large-v3, and Demucs checkpoints are downloaded f
 Thank you to the authors and maintainers of the models and tools used by this workbench:
 
 - [YingMusic-Singer-Plus](https://github.com/ASLP-lab/YingMusic-Singer-Plus), by Chunbo Hao, Junjie Zheng, Guobin Ma, Yuepeng Jiang, Huakang Chen, Wenjie Tian, Gongyu Chen, Zihao Chen, and Lei Xie, for lyric-controlled singing synthesis and melody-preserving editing.
+- [SoulX-Singer](https://github.com/Soul-AILab/SoulX-Singer), by Soul AI Lab, for melody and score control. See the [paper](https://arxiv.org/abs/2602.07803).
 - [Demucs](https://github.com/facebookresearch/demucs) for vocal and accompaniment separation with `htdemucs`.
 - [Faster-Whisper](https://github.com/SYSTRAN/faster-whisper) and [Whisper large-v3](https://huggingface.co/openai/whisper-large-v3) for local lyric transcription.
 - YingMusic-Singer-Plus also acknowledges [F5-TTS](https://github.com/SWivid/F5-TTS), [Stable Audio](https://github.com/Stability-AI/stable-audio-tools), [SOME](https://github.com/openvpi/SOME), [DiffRhythm](https://github.com/ASLP-lab/DiffRhythm), [GTSinger](https://github.com/GTSinger/GTSinger), and [Emilia](https://github.com/open-mmlab/Emilia).

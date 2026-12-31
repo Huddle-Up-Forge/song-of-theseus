@@ -9,12 +9,13 @@ export function useStudioFlow(project: StudioProject | null, initial: Stage = 'e
   const [stage, setStage] = useState<Stage>(initial);
   const [converted, setConverted] = useState(false);
   const conversion = project?.voice_conversion;
+  const engine = project && 'singing_engine' in project ? project.singing_engine : null;
   const last = project?.last_generation;
   useEffect(() => { setStage(initial); }, [project?.id, initial]);
   useEffect(() => {
     setConverted(Boolean(conversion && (!last || last.voice_conversion_id === conversion.id ||
       Date.parse(conversion.created_at) > Date.parse(last.created_at))));
-  }, [project?.id, conversion?.id, last?.created_at]);
+  }, [project?.id, engine, conversion?.id, last?.created_at]);
 
   function go(next: Stage, useConversion?: boolean) {
     if (useConversion !== undefined) setConverted(useConversion);
